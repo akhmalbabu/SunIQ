@@ -37,7 +37,11 @@ import {
   setClientCache,
 } from "@/lib/client-cache";
 import { mergeLivePointChronological } from "@/lib/live-chart-merge";
-import { shiftIstDate } from "@/lib/time";
+import {
+  computeSunriseSunsetForDate,
+  resolvePlantCoordinates,
+} from "@/lib/sun-astronomy";
+import { getIstParts, shiftIstDate } from "@/lib/time";
 
 interface HourlyWeatherPoint {
   timeIso: string;
@@ -335,10 +339,18 @@ export default function WeatherAndAiPage() {
   const activeHourly = data.selectedHourly ?? weather.todayHourly;
   const activeSummary = data.selectedSummary;
 
+  const astroFallbackWin = computeSunriseSunsetForDate({
+    ...resolvePlantCoordinates(weather.location.latitude, weather.location.longitude),
+    dateStr: activeDate || todayDate || getIstParts().dateStr,
+  });
   const activeStartHour =
-    activeSummary?.startHour ?? weather.todaySunWindow?.startHour ?? 6;
+    activeSummary?.startHour ??
+    weather.todaySunWindow?.startHour ??
+    astroFallbackWin.startHour;
   const activeEndHour =
-    activeSummary?.endHour ?? weather.todaySunWindow?.endHour ?? 19;
+    activeSummary?.endHour ??
+    weather.todaySunWindow?.endHour ??
+    astroFallbackWin.endHour;
 
   const baseMerged: MergedWeatherCurvePoint[] = data.mergedCurve?.length
     ? data.mergedCurve

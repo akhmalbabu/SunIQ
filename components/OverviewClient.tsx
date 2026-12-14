@@ -32,6 +32,7 @@ import { useAuth } from "@/components/AuthProvider";
 import {
   fetchWithClientCache,
   getClientCache,
+  invalidateClientCache,
   setClientCache,
 } from "@/lib/client-cache";
 import { mergeLivePointChronological } from "@/lib/live-chart-merge";
@@ -103,6 +104,8 @@ interface DashboardSnapshot {
     todaySunWindow?: {
       sunriseIso?: string;
       sunsetIso?: string;
+      startHour?: number;
+      endHour?: number;
     };
     todayHourly?: Array<{
       hour: number;
@@ -111,6 +114,12 @@ interface DashboardSnapshot {
       predictedPowerW: number;
       tempC: number;
     }>;
+  };
+  hourlyAiStatus?: {
+    currentHourSlot: number;
+    startHour: number;
+    endHour: number;
+    hasCurrentHourReport: boolean;
   };
   overview: {
     row1: {
@@ -205,6 +214,7 @@ export default function OverviewClient() {
   const selectedDateRef = useRef<string | null>(
     initialSavedDate ?? initialCachedSnapshot?.navigation.selectedDate ?? null
   );
+  const triggeredAiHoursRef = useRef<Set<string>>(new Set());
   const [loading, setLoading] = useState(!initialCachedSnapshot);
   const [dateBusy, setDateBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -320,6 +330,60 @@ export default function OverviewClient() {
     return () => clearInterval(interval);
   }, [fetchDashboard]);
 
+  // Background auto-trigger for Hourly AI during live sunrise–sunset hours when un-generated
+  useEffect(() => {
+    if (!data || !data.navigation.isToday || !data.hourlyAiStatus) return;
+    const { currentHourSlot, startHour, endHour, hasCurrentHourReport } =
+      data.hourlyAiStatus;
+
+    const nowIst = getIstParts();
+    if (
+      nowIst.dateStr !== data.navigation.todayDate ||
+      nowIst.hour !== currentHourSlot
+    ) {
+      return;
+    }
+
+    if (
+      hasCurrentHourReport ||
+      currentHourSlot < startHour ||
+      currentHourSlot >= endHour
+    ) {
+      return;
+    }
+
+    const dedupKey = `${userId || "anon"}:${data.navigation.todayDate}:${currentHourSlot}`;
+    if (triggeredAiHoursRef.current.has(dedupKey)) return;
+
+    try {
+      const storageKey = `suniq_ai_auto_${dedupKey}`;
+      if (window.sessionStorage.getItem(storageKey) === "1") {
+        triggeredAiHoursRef.current.add(dedupKey);
+        return;
+      }
+      window.sessionStorage.setItem(storageKey, "1");
+    } catch {
+      // Ignore sessionStorage availability issues
+    }
+    triggeredAiHoursRef.current.add(dedupKey);
+
+    let cancelled = false;
+    void fetch("/api/cron/hourly-ai", { method: "GET", cache: "no-store" })
+      .then((res) => {
+        if (!cancelled && res.ok) {
+          invalidateClientCache(userId, "hourly-reports:");
+          invalidateClientCache(userId, "dashboard:");
+        }
+      })
+      .catch(() => {
+        // Non-blocking background trigger
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [data, userId]);
+
   const handleStepDay = (deltaDays: number) => {
     if (!data) return;
     const nextDate = shiftIstDate(data.navigation.selectedDate, deltaDays);
@@ -381,13 +445,32 @@ export default function OverviewClient() {
   const row3 = overview.row3;
   const row5 = overview.row5;
 
+  const chartSunWin =
+    typeof data.weather?.todaySunWindow?.startHour === "number" &&
+    typeof data.weather?.todaySunWindow?.endHour === "number"
+      ? {
+          startHour: data.weather.todaySunWindow.startHour,
+          endHour: data.weather.todaySunWindow.endHour,
+        }
+      : resolveSunWindow({
+          sunriseIso: data.weather?.todaySunWindow?.sunriseIso,
+          sunsetIso: data.weather?.todaySunWindow?.sunsetIso,
+          ...resolvePlantCoordinates(
+            config.latitude ?? data.weather?.location?.latitude,
+            config.longitude ?? data.weather?.location?.longitude
+          ),
+          dateStr: navigation.selectedDate,
+        });
+  const chartStartMinute = Math.max(0, chartSunWin.startHour * 60);
+  const chartEndMinute = Math.min(23 * 60 + 59, chartSunWin.endHour * 60);
+
   const chartSeries =
     isToday && liveOverlay && liveOverlay.dateStr === navigation.selectedDate
       ? mergeLivePointChronological(
           overview.chartSeries,
           liveOverlay.minuteKey,
-          360,
-          1140,
+          chartStartMinute,
+          chartEndMinute,
           ({ prev, next }) => ({
             timeKey: liveOverlay.minuteKey,
             timeLabel: liveOverlay.timeLabel,

@@ -112,7 +112,7 @@ async function fetchHourPrecipitationMm(
       `?latitude=${encodeURIComponent(String(latitude))}` +
       `&longitude=${encodeURIComponent(String(longitude))}` +
       `&hourly=precipitation` +
-      `&timezone=Asia%2FKolkata&forecast_days=1`;
+      `&timezone=auto&forecast_days=1`;
     const res = await fetch(url, {
       signal: AbortSignal.timeout(5000),
       cache: "no-store",
@@ -377,7 +377,7 @@ export async function runAutonomousHourlyAnalysisForUser(
         forceWeatherRefresh: true,
         configOverride: config,
       }),
-      fetchHourPrecipitationMm(config.latitude, config.longitude, ist.dateStr, hourSlot),
+      fetchHourPrecipitationMm(coords.latitude, coords.longitude, ist.dateStr, hourSlot),
     ]);
 
     const liveSunWin = snapshot.weather.todaySunWindow ?? sunWin;

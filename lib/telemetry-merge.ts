@@ -1,5 +1,6 @@
 import { TelemetryLog, TelemetryReading } from "@prisma/client";
 import { formatHourMinute12h, getIstParts } from "./time";
+import { computeSunriseSunsetForDate, resolvePlantCoordinates } from "./sun-astronomy";
 import {
   HourlySolarWeather,
   interpolatePredictedPowerForMinute,
@@ -189,16 +190,20 @@ export function buildCombinedIntradaySeries(params: {
     params.officialDayKwh,
     params.capacityKw
   );
+  const fallbackSunWin = computeSunriseSunsetForDate({
+    ...resolvePlantCoordinates(null, null),
+    dateStr: getIstParts().dateStr,
+  });
   const minHour =
     params.startHour ??
     (params.hourlyForSelected.length > 0
       ? Math.min(...params.hourlyForSelected.map((h) => h.hour))
-      : 6);
+      : fallbackSunWin.startHour);
   const maxHour =
     params.endHour ??
     (params.hourlyForSelected.length > 0
       ? Math.max(...params.hourlyForSelected.map((h) => h.hour))
-      : 19);
+      : fallbackSunWin.endHour);
   const timeline = buildUnifiedTimelineMinutes(
     actualMap,
     minHour * 60,
@@ -254,16 +259,20 @@ export function buildWeatherMergedCurve(params: {
   startHour?: number;
   endHour?: number;
 }): WeatherCurvePoint[] {
+  const fallbackSunWin = computeSunriseSunsetForDate({
+    ...resolvePlantCoordinates(null, null),
+    dateStr: getIstParts().dateStr,
+  });
   const minHour =
     params.startHour ??
     (params.selectedHourly.length > 0
       ? Math.min(...params.selectedHourly.map((h) => h.hour))
-      : 5);
+      : fallbackSunWin.startHour);
   const maxHour =
     params.endHour ??
     (params.selectedHourly.length > 0
       ? Math.max(...params.selectedHourly.map((h) => h.hour))
-      : 20);
+      : fallbackSunWin.endHour);
   const dayHours = params.selectedHourly.filter(
     (h) => h.hour >= minHour && h.hour <= maxHour
   );

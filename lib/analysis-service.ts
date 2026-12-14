@@ -6,6 +6,10 @@ import {
   mergeActualMinuteMap,
 } from "./telemetry-merge";
 import {
+  computeSunriseSunsetForDate,
+  resolvePlantCoordinates,
+} from "./sun-astronomy";
+import {
   formatHourMinute12h,
   formatIstDateFull,
   getIstDayBounds,
@@ -137,8 +141,17 @@ export async function getAnalysisSnapshot(
       buckets.set(key, cur);
     }
 
+    const coords = resolvePlantCoordinates(config.latitude, config.longitude);
+    const sunWin = computeSunriseSunsetForDate({
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      dateStr: dayKey,
+    });
+    const chartStartMin = Math.floor((sunWin.startHour * 60) / 30) * 30;
+    const chartEndMin = Math.min(23 * 60 + 30, Math.ceil((sunWin.endHour * 60) / 30) * 30);
+
     const chart: AnalysisChartBar[] = [];
-    for (let m = 360; m <= 1110; m += 30) {
+    for (let m = chartStartMin; m <= chartEndMin; m += 30) {
       const h = Math.floor(m / 60);
       const min = m % 60;
       const key = `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;

@@ -3,6 +3,7 @@ import { prisma } from "./prisma";
 import {
   calculateSolarPosition,
   computeSunriseSunsetForDate,
+  resolvePlantCoordinates,
   resolveSunWindow,
   type SunWindowBounds,
 } from "./sun-astronomy";
@@ -337,11 +338,13 @@ function getDayLabel(dateStr: string, todayIst: string): string {
 }
 
 function getWeatherCacheKey(config: PlantConfig, todayIst: string): string {
-  return `${config.latitude.toFixed(4)}:${config.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:${todayIst}:v3`;
+  const coords = resolvePlantCoordinates(config.latitude, config.longitude);
+  return `${coords.latitude.toFixed(4)}:${coords.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:${todayIst}:v4`;
 }
 
 function getWeatherGeoPrefix(config: PlantConfig): string {
-  return `${config.latitude.toFixed(4)}:${config.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:`;
+  const coords = resolvePlantCoordinates(config.latitude, config.longitude);
+  return `${coords.latitude.toFixed(4)}:${coords.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:`;
 }
 
 export function isWeatherCacheStale(
@@ -358,15 +361,16 @@ export function isWeatherCacheStale(
 }
 
 async function fetchOpenMeteoForecastRaw(config: PlantConfig): Promise<OpenMeteoRaw | null> {
+  const coords = resolvePlantCoordinates(config.latitude, config.longitude);
   const url =
     `https://api.open-meteo.com/v1/forecast` +
-    `?latitude=${encodeURIComponent(String(config.latitude))}` +
-    `&longitude=${encodeURIComponent(String(config.longitude))}` +
+    `?latitude=${encodeURIComponent(String(coords.latitude))}` +
+    `&longitude=${encodeURIComponent(String(coords.longitude))}` +
     `&hourly=temperature_2m,cloud_cover,precipitation,shortwave_radiation,direct_radiation,global_tilted_irradiance,weather_code` +
     `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration,sunrise,sunset` +
     `&tilt=${encodeURIComponent(String(config.panelTilt))}` +
     `&azimuth=${encodeURIComponent(String(config.panelAzimuth))}` +
-    `&timezone=Asia%2FKolkata&past_days=14&forecast_days=7`;
+    `&timezone=auto&past_days=14&forecast_days=7`;
 
   try {
     const res = await fetch(url, {
@@ -438,6 +442,7 @@ export async function getWeatherAndSolarForecast(options: {
     (await prisma.plantConfig.findUnique({ where: { userId } })) ??
     (await prisma.plantConfig.create({ data: { userId } }));
 
+  const plantCoords = resolvePlantCoordinates(config.latitude, config.longitude);
   const todayIst = getIstParts().dateStr;
   const cacheKey = getWeatherCacheKey(config, todayIst);
   const geoPrefix = getWeatherGeoPrefix(config);
@@ -518,8 +523,8 @@ export async function getWeatherAndSolarForecast(options: {
         todayIst,
         config.panelTilt,
         config.panelAzimuth,
-        config.latitude,
-        config.longitude
+        plantCoords.latitude,
+        plantCoords.longitude
       );
       isFallback = true;
       fetchedAt = new Date().toISOString();
@@ -553,8 +558,8 @@ export async function getWeatherAndSolarForecast(options: {
       resolveSunWindow({
         sunriseIso: raw.daily?.sunrise?.[i],
         sunsetIso: raw.daily?.sunset?.[i],
-        latitude: config.latitude,
-        longitude: config.longitude,
+        latitude: plantCoords.latitude,
+        longitude: plantCoords.longitude,
         dateStr: d,
       })
     );
@@ -563,8 +568,8 @@ export async function getWeatherAndSolarForecast(options: {
     const existing = sunWindowByDate.get(d);
     if (existing) return existing;
     const computed = resolveSunWindow({
-      latitude: config.latitude,
-      longitude: config.longitude,
+      latitude: plantCoords.latitude,
+      longitude: plantCoords.longitude,
       dateStr: d,
     });
     sunWindowByDate.set(d, computed);
@@ -590,8 +595,8 @@ export async function getWeatherAndSolarForecast(options: {
       dateStr,
       hour,
       sunWindow: sunWin,
-      latitude: config.latitude,
-      longitude: config.longitude,
+      latitude: plantCoords.latitude,
+      longitude: plantCoords.longitude,
       shortwaveWm2: ghi,
       directRadWm2: directRad,
       gtiWm2: gti,
@@ -652,8 +657,8 @@ export async function getWeatherAndSolarForecast(options: {
       dateStr,
       hour,
       sunWindow: sunWin,
-      latitude: config.latitude,
-      longitude: config.longitude,
+      latitude: plantCoords.latitude,
+      longitude: plantCoords.longitude,
       shortwaveWm2: ghi,
       directRadWm2: directRad,
       gtiWm2: gti,
@@ -762,8 +767,8 @@ export async function getWeatherAndSolarForecast(options: {
     fetchedAt,
     isFallback,
     location: {
-      latitude: config.latitude,
-      longitude: config.longitude,
+      latitude: plantCoords.latitude,
+      longitude: plantCoords.longitude,
       panelTilt: config.panelTilt,
       panelAzimuth: config.panelAzimuth,
     },
@@ -981,6 +986,7 @@ export async function getHourlyWeatherForDate(
     options?.configOverride ??
     (await prisma.plantConfig.findUnique({ where: { userId } })) ??
     (await prisma.plantConfig.create({ data: { userId } }));
+  const plantCoords = resolvePlantCoordinates(config.latitude, config.longitude);
 
   const weather =
     options?.weatherOverride ??
@@ -1034,15 +1040,15 @@ export async function getHourlyWeatherForDate(
   try {
     const archiveUrl =
       `https://archive-api.open-meteo.com/v1/archive` +
-      `?latitude=${encodeURIComponent(String(config.latitude))}` +
-      `&longitude=${encodeURIComponent(String(config.longitude))}` +
+      `?latitude=${encodeURIComponent(String(plantCoords.latitude))}` +
+      `&longitude=${encodeURIComponent(String(plantCoords.longitude))}` +
       `&start_date=${encodeURIComponent(selectedDate)}` +
       `&end_date=${encodeURIComponent(selectedDate)}` +
       `&hourly=temperature_2m,cloud_cover,precipitation,shortwave_radiation,direct_radiation,global_tilted_irradiance,weather_code` +
       `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration,sunrise,sunset` +
       `&tilt=${encodeURIComponent(String(config.panelTilt))}` +
       `&azimuth=${encodeURIComponent(String(config.panelAzimuth))}` +
-      `&timezone=Asia%2FKolkata`;
+      `&timezone=auto`;
     const res = await fetch(archiveUrl, {
       signal: AbortSignal.timeout(6500),
       cache: "no-store",
@@ -1065,8 +1071,8 @@ export async function getHourlyWeatherForDate(
     todayDate,
     config.panelTilt,
     config.panelAzimuth,
-    config.latitude,
-    config.longitude
+    plantCoords.latitude,
+    plantCoords.longitude
   );
 
   return {

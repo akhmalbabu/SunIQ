@@ -160,6 +160,7 @@ export async function getCompleteDashboardSnapshot(options: {
     unreadAlertCount,
     calibration,
     cycleSummaries,
+    currentHourAiReport,
   ] = await Promise.all([
     prisma.weatherCache.findUnique({ where: { userId } }),
     prisma.dailySummary.findMany({
@@ -248,6 +249,16 @@ export async function getCompleteDashboardSnapshot(options: {
         date: { gte: cycleWindow.cycleStart, lte: todayIst },
       },
       orderBy: { date: "asc" },
+    }),
+    prisma.hourlyAiReport.findUnique({
+      where: {
+        userId_dateStr_hourSlot: {
+          userId,
+          dateStr: todayIst,
+          hourSlot: ist.hour,
+        },
+      },
+      select: { id: true },
     }),
   ]);
 
@@ -863,6 +874,12 @@ export async function getCompleteDashboardSnapshot(options: {
       },
     },
     weather,
+    hourlyAiStatus: {
+      currentHourSlot: ist.hour,
+      startHour: weather.todaySunWindow.startHour,
+      endHour: weather.todaySunWindow.endHour,
+      hasCurrentHourReport: Boolean(currentHourAiReport),
+    },
     advisorCards,
     overVoltage: {
       liveGridVoltageV,
