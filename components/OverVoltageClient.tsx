@@ -23,6 +23,12 @@ import { MetricCard } from "@/components/MetricCard";
 import { PageLoader } from "@/components/PageLoader";
 import { PlainAlertCard } from "@/components/PlainAlertCard";
 import { useLiveTelemetry } from "@/components/LiveTelemetryProvider";
+import { useAuth } from "@/components/AuthProvider";
+import {
+  fetchWithClientCache,
+  getClientCache,
+  setClientCache,
+} from "@/lib/client-cache";
 import { mergeLivePointChronological } from "@/lib/live-chart-merge";
 import { shiftIstDate } from "@/lib/time";
 
@@ -87,37 +93,64 @@ interface OverVoltageResponse {
 }
 
 export default function OverVoltagePage() {
+  const { user } = useAuth();
+  const userId = user?.id;
   const { liveData } = useLiveTelemetry();
-  const [data, setData] = useState<OverVoltageResponse | null>(null);
-  const [selectedDate, setSelectedDate] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+
+  const initialSavedDate = getClientCache<string>(userId, "ui:overvolt:date");
+  const initialCached = getClientCache<OverVoltageResponse>(
+    userId,
+    `dashboard:${initialSavedDate ?? "today"}`
+  );
+
+  const [data, setData] = useState<OverVoltageResponse | null>(initialCached);
+  const [selectedDate, setSelectedDate] = useState<string | null>(
+    initialSavedDate ?? initialCached?.navigation?.selectedDate ?? null
+  );
+  const [loading, setLoading] = useState(!initialCached);
   const [switchingDate, setSwitchingDate] = useState(false);
   const [showAllRecent, setShowAllRecent] = useState(false);
   const [filter, setFilter] = useState<"all" | "daytime_trip" | "overvoltage">("all");
 
-  const loadData = useCallback(async (dateOverride?: string | null, isSwitch = false) => {
-    try {
-      if (isSwitch) setSwitchingDate(true);
-      const q = dateOverride ? `?date=${encodeURIComponent(dateOverride)}` : "";
-      const res = await fetch(`/api/dashboard${q}`, { cache: "no-store" });
-      if (res.ok) {
-        const json = (await res.json()) as OverVoltageResponse;
-        setData(json);
-        if (json.navigation?.selectedDate) {
-          setSelectedDate(json.navigation.selectedDate);
+  const loadData = useCallback(
+    async (dateOverride?: string | null) => {
+      const cacheKey = `dashboard:${dateOverride ?? "today"}`;
+      try {
+        const q = dateOverride ? `?date=${encodeURIComponent(dateOverride)}` : "";
+        const json = await fetchWithClientCache<OverVoltageResponse | null>(
+          userId,
+          cacheKey,
+          async () => {
+            const res = await fetch(`/api/dashboard${q}`, { cache: "no-store" });
+            if (!res.ok) return null;
+            return (await res.json()) as OverVoltageResponse;
+          }
+        );
+
+        if (json) {
+          if (json.navigation?.selectedDate) {
+            setClientCache(userId, "ui:overvolt:date", json.navigation.selectedDate);
+            setClientCache(userId, `dashboard:${json.navigation.selectedDate}`, json);
+            if (json.navigation.isToday) {
+              setClientCache(userId, "dashboard:today", json);
+            }
+            setSelectedDate(json.navigation.selectedDate);
+          }
+          setData(json);
         }
+      } finally {
+        setLoading(false);
+        setSwitchingDate(false);
       }
-    } finally {
-      setLoading(false);
-      setSwitchingDate(false);
-    }
-  }, []);
+    },
+    [userId]
+  );
 
   useEffect(() => {
-    void loadData(selectedDate, false);
+    void loadData(selectedDate);
     const id = setInterval(() => {
       if (document.visibilityState === "visible") {
-        void loadData(selectedDate, false);
+        void loadData(selectedDate);
       }
     }, 60_000);
     return () => clearInterval(id);
@@ -143,8 +176,11 @@ export default function OverVoltagePage() {
   const handleStepDate = (deltaDays: number) => {
     const next = shiftIstDate(activeDate, deltaDays);
     if (next > todayDate) return;
+    setClientCache(userId, "ui:overvolt:date", next);
+    const cached = getClientCache<OverVoltageResponse>(userId, `dashboard:${next}`);
+    if (cached) setData(cached);
+    else setSwitchingDate(true);
     setSelectedDate(next);
-    void loadData(next, true);
   };
 
   const voltTone =

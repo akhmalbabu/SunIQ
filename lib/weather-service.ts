@@ -1,5 +1,13 @@
+import type { PlantConfig, WeatherCache } from "@prisma/client";
 import { prisma } from "./prisma";
 import { formatHourMinute12h, formatIstDateFull, formatIstDateShort, getIstParts, shiftIstDate } from "./time";
+
+export interface WeatherPastCompletedRow {
+  date: string;
+  generationKwh: number;
+}
+
+const weatherBgRefreshInFlight = new Map<string, Promise<void>>();
 
 export interface HourlySolarWeather {
   timeIso: string; // YYYY-MM-DDTHH:00 (IST)
@@ -195,91 +203,181 @@ function getDayLabel(dateStr: string, todayIst: string): string {
   return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][dt.getUTCDay()];
 }
 
+function getWeatherCacheKey(config: PlantConfig, todayIst: string): string {
+  return `${config.latitude.toFixed(4)}:${config.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:${todayIst}:v2`;
+}
+
+function getWeatherGeoPrefix(config: PlantConfig): string {
+  return `${config.latitude.toFixed(4)}:${config.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:`;
+}
+
+export function isWeatherCacheStale(
+  cached: { cacheKey: string; fetchedAt: Date } | null | undefined,
+  config: PlantConfig
+): boolean {
+  const todayIst = getIstParts().dateStr;
+  const cacheKey = getWeatherCacheKey(config, todayIst);
+  if (!cached) return true;
+  return (
+    cached.cacheKey !== cacheKey ||
+    Date.now() - cached.fetchedAt.getTime() >= 30 * 60 * 1000
+  );
+}
+
+async function fetchOpenMeteoForecastRaw(config: PlantConfig): Promise<OpenMeteoRaw | null> {
+  const url =
+    `https://api.open-meteo.com/v1/forecast` +
+    `?latitude=${encodeURIComponent(String(config.latitude))}` +
+    `&longitude=${encodeURIComponent(String(config.longitude))}` +
+    `&hourly=temperature_2m,cloud_cover,shortwave_radiation,global_tilted_irradiance,weather_code` +
+    `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration` +
+    `&tilt=${encodeURIComponent(String(config.panelTilt))}` +
+    `&azimuth=${encodeURIComponent(String(config.panelAzimuth))}` +
+    `&timezone=Asia%2FKolkata&past_days=14&forecast_days=7`;
+
+  try {
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(7000),
+      cache: "no-store",
+    });
+    if (res.ok) {
+      const json = (await res.json()) as OpenMeteoRaw;
+      if (json?.hourly?.time?.length) {
+        return json;
+      }
+    }
+  } catch {
+    // Fallback gracefully if offline or Open-Meteo unreachable
+  }
+  return null;
+}
+
+export async function refreshWeatherCacheInBackground(
+  config: PlantConfig
+): Promise<void> {
+  const existingPromise = weatherBgRefreshInFlight.get(config.userId);
+  if (existingPromise) return existingPromise;
+
+  const job = (async () => {
+    try {
+      const todayIst = getIstParts().dateStr;
+      const cacheKey = getWeatherCacheKey(config, todayIst);
+      const raw = await fetchOpenMeteoForecastRaw(config);
+      if (!raw) return;
+
+      const now = new Date();
+      await prisma.weatherCache.upsert({
+        where: { userId: config.userId },
+        update: {
+          cacheKey,
+          payloadJson: JSON.stringify({ raw, isFallback: false }),
+          fetchedAt: now,
+        },
+        create: {
+          userId: config.userId,
+          cacheKey,
+          payloadJson: JSON.stringify({ raw, isFallback: false }),
+          fetchedAt: now,
+        },
+      });
+    } catch {
+      // ignore background weather refresh failure
+    } finally {
+      weatherBgRefreshInFlight.delete(config.userId);
+    }
+  })();
+
+  weatherBgRefreshInFlight.set(config.userId, job);
+  return job;
+}
+
 export async function getWeatherAndSolarForecast(options: {
   userId: string;
   forceRefresh?: boolean;
+  configOverride?: PlantConfig;
+  weatherCacheOverride?: WeatherCache | null;
+  pastCompletedOverride?: WeatherPastCompletedRow[];
+  allowStaleCache?: boolean;
 }): Promise<WeatherForecastPayload> {
   const { userId } = options;
-  const config = await prisma.plantConfig.upsert({
-    where: { userId },
-    update: {},
-    create: { userId },
-  });
+  const config =
+    options.configOverride ??
+    (await prisma.plantConfig.findUnique({ where: { userId } })) ??
+    (await prisma.plantConfig.create({ data: { userId } }));
 
   const todayIst = getIstParts().dateStr;
-  const cacheKey = `${config.latitude.toFixed(4)}:${config.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:${todayIst}:v2`;
+  const cacheKey = getWeatherCacheKey(config, todayIst);
+  const geoPrefix = getWeatherGeoPrefix(config);
+
+  const [cachedRow, pastCompleted] = await Promise.all([
+    options.weatherCacheOverride !== undefined
+      ? Promise.resolve(options.weatherCacheOverride)
+      : prisma.weatherCache.findUnique({ where: { userId } }),
+    options.pastCompletedOverride !== undefined
+      ? Promise.resolve(options.pastCompletedOverride)
+      : prisma.dailySummary.findMany({
+          where: {
+            userId,
+            isCompleted: true,
+            date: { lt: todayIst },
+            generationKwh: { gt: 3.0 },
+          },
+          select: { date: true, generationKwh: true },
+          orderBy: { date: "desc" },
+          take: 7,
+        }),
+  ]);
 
   let raw: OpenMeteoRaw | null = null;
   let isFallback = false;
   let fetchedAt = new Date().toISOString();
 
-  // Check DB cache (< 30 mins fresh) unless forced
-  if (!options.forceRefresh) {
-    const cached = await prisma.weatherCache.findUnique({ where: { userId } });
-    if (
-      cached &&
-      cached.cacheKey === cacheKey &&
-      Date.now() - cached.fetchedAt.getTime() < 30 * 60 * 1000
-    ) {
-      try {
-        const parsed = JSON.parse(cached.payloadJson) as {
-          raw: OpenMeteoRaw;
-          isFallback?: boolean;
-        };
-        if (parsed?.raw?.hourly?.time?.length) {
-          raw = parsed.raw;
-          isFallback = Boolean(parsed.isFallback);
-          fetchedAt = cached.fetchedAt.toISOString();
-        }
-      } catch {
-        raw = null;
+  let parsedCached: { raw: OpenMeteoRaw; isFallback?: boolean } | null = null;
+  if (cachedRow) {
+    try {
+      const parsed = JSON.parse(cachedRow.payloadJson) as {
+        raw: OpenMeteoRaw;
+        isFallback?: boolean;
+      };
+      if (parsed?.raw?.hourly?.time?.length) {
+        parsedCached = parsed;
       }
+    } catch {
+      parsedCached = null;
     }
   }
 
+  // Use fresh cache (< 30 mins), OR stale same-geometry cache covering today when allowStaleCache is enabled
+  if (!options.forceRefresh && parsedCached && cachedRow) {
+    const isFresh =
+      cachedRow.cacheKey === cacheKey &&
+      Date.now() - cachedRow.fetchedAt.getTime() < 30 * 60 * 1000;
+    const isUsableStale =
+      Boolean(options.allowStaleCache) &&
+      cachedRow.cacheKey.startsWith(geoPrefix) &&
+      parsedCached.raw.hourly.time.some((t) => t.startsWith(todayIst));
+
+    if (isFresh || isUsableStale) {
+      raw = parsedCached.raw;
+      isFallback = Boolean(parsedCached.isFallback);
+      fetchedAt = cachedRow.fetchedAt.toISOString();
+    }
+  }
+
+  const pendingWrites: Promise<unknown>[] = [];
+
   if (!raw) {
-    const url =
-      `https://api.open-meteo.com/v1/forecast` +
-      `?latitude=${encodeURIComponent(String(config.latitude))}` +
-      `&longitude=${encodeURIComponent(String(config.longitude))}` +
-      `&hourly=temperature_2m,cloud_cover,shortwave_radiation,global_tilted_irradiance,weather_code` +
-      `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration` +
-      `&tilt=${encodeURIComponent(String(config.panelTilt))}` +
-      `&azimuth=${encodeURIComponent(String(config.panelAzimuth))}` +
-      `&timezone=Asia%2FKolkata&past_days=14&forecast_days=7`;
-
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 7000);
-      const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
-      clearTimeout(timer);
-
-      if (res.ok) {
-        const json = (await res.json()) as OpenMeteoRaw;
-        if (json?.hourly?.time?.length) {
-          raw = json;
-          isFallback = false;
-          fetchedAt = new Date().toISOString();
-        }
-      }
-    } catch {
-      // Fallback gracefully if offline or Open-Meteo unreachable
+    const liveRaw = await fetchOpenMeteoForecastRaw(config);
+    if (liveRaw) {
+      raw = liveRaw;
+      isFallback = false;
+      fetchedAt = new Date().toISOString();
     }
 
-    if (!raw) {
-      const existingCache = await prisma.weatherCache.findUnique({ where: { userId } });
-      if (existingCache) {
-        try {
-          const parsed = JSON.parse(existingCache.payloadJson) as { raw: OpenMeteoRaw };
-          if (parsed?.raw?.hourly?.time?.some((t) => t.startsWith(todayIst))) {
-            raw = parsed.raw;
-            isFallback = true;
-            fetchedAt = existingCache.fetchedAt.toISOString();
-          }
-        } catch {
-          raw = null;
-        }
-      }
+    if (!raw && parsedCached && parsedCached.raw.hourly.time.some((t) => t.startsWith(todayIst))) {
+      raw = parsedCached.raw;
+      isFallback = true;
+      fetchedAt = cachedRow!.fetchedAt.toISOString();
     }
 
     if (!raw) {
@@ -288,20 +386,22 @@ export async function getWeatherAndSolarForecast(options: {
       fetchedAt = new Date().toISOString();
     }
 
-    await prisma.weatherCache.upsert({
-      where: { userId },
-      update: {
-        cacheKey,
-        payloadJson: JSON.stringify({ raw, isFallback }),
-        fetchedAt: new Date(fetchedAt),
-      },
-      create: {
-        userId,
-        cacheKey,
-        payloadJson: JSON.stringify({ raw, isFallback }),
-        fetchedAt: new Date(fetchedAt),
-      },
-    });
+    pendingWrites.push(
+      prisma.weatherCache.upsert({
+        where: { userId },
+        update: {
+          cacheKey,
+          payloadJson: JSON.stringify({ raw, isFallback }),
+          fetchedAt: new Date(fetchedAt),
+        },
+        create: {
+          userId,
+          cacheKey,
+          payloadJson: JSON.stringify({ raw, isFallback }),
+          fetchedAt: new Date(fetchedAt),
+        },
+      })
+    );
   }
 
   // Build hourly records (initially uncalibrated, then apply calibration)
@@ -320,17 +420,6 @@ export async function getWeatherAndSolarForecast(options: {
   }
 
   // Compute efficiencyCalFactor ONLY from completed past full days, strictly clamped [0.85, 1.08]
-  const pastCompleted = await prisma.dailySummary.findMany({
-    where: {
-      userId,
-      isCompleted: true,
-      date: { lt: todayIst },
-      generationKwh: { gt: 3.0 },
-    },
-    orderBy: { date: "desc" },
-    take: 7,
-  });
-
   let calFactor = config.efficiencyCalFactor || 0.95;
   if (pastCompleted.length > 0) {
     let actualSum = 0;
@@ -346,14 +435,20 @@ export async function getWeatherAndSolarForecast(options: {
       const rawRatio = actualSum / uncalSum;
       calFactor = Number(Math.min(1.08, Math.max(0.85, rawRatio)).toFixed(3));
       if (Math.abs(calFactor - config.efficiencyCalFactor) >= 0.005) {
-        await prisma.plantConfig.update({
-          where: { userId },
-          data: { efficiencyCalFactor: calFactor },
-        });
+        pendingWrites.push(
+          prisma.plantConfig.update({
+            where: { userId },
+            data: { efficiencyCalFactor: calFactor },
+          })
+        );
       }
     }
   }
   calFactor = Math.min(1.08, Math.max(0.85, calFactor));
+
+  if (pendingWrites.length > 0) {
+    await Promise.all(pendingWrites);
+  }
 
   const hourlyByDate = new Map<string, HourlySolarWeather[]>();
   for (let i = 0; i < times.length; i++) {
@@ -605,16 +700,25 @@ function buildArchiveOrSyntheticDateHours(
 export async function getHourlyWeatherForDate(
   userId: string,
   requestedDate?: string | null,
-  options?: { forceRefresh?: boolean }
+  options?: {
+    forceRefresh?: boolean;
+    configOverride?: PlantConfig;
+    weatherOverride?: WeatherForecastPayload;
+  }
 ): Promise<WeatherDateViewPayload> {
-  const [weather, config] = await Promise.all([
-    getWeatherAndSolarForecast({ userId, ...options }),
-    prisma.plantConfig.upsert({
-      where: { userId },
-      update: {},
-      create: { userId },
-    }),
-  ]);
+  const config =
+    options?.configOverride ??
+    (await prisma.plantConfig.findUnique({ where: { userId } })) ??
+    (await prisma.plantConfig.create({ data: { userId } }));
+
+  const weather =
+    options?.weatherOverride ??
+    (await getWeatherAndSolarForecast({
+      userId,
+      forceRefresh: options?.forceRefresh,
+      configOverride: config,
+      allowStaleCache: !options?.forceRefresh,
+    }));
 
   const todayDate = weather.todayDate;
   const maxForecastDate =

@@ -1,14 +1,16 @@
 import { NextRequest, NextResponse, connection } from "next/server";
-import { requireAuth } from "@/lib/auth";
+import { requireAuthWithConfig } from "@/lib/auth";
 import { fetchLiveDeyeTelemetry } from "@/lib/deye-service";
 
 export async function GET(request: NextRequest) {
   await connection();
-  const auth = await requireAuth(request);
+  const auth = await requireAuthWithConfig(request);
   if (!auth.ok) return auth.response;
 
   try {
-    const payload = await fetchLiveDeyeTelemetry(auth.user.id);
+    const payload = await fetchLiveDeyeTelemetry(auth.user.id, {
+      configOverride: auth.config,
+    });
     return NextResponse.json(payload, {
       headers: {
         "Cache-Control": "no-store, max-age=0",

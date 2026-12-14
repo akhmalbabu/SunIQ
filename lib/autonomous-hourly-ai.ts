@@ -347,7 +347,11 @@ export async function runAutonomousHourlyAnalysisForUser(
     }
 
     const [snapshot, precipitationMm] = await Promise.all([
-      getCompleteDashboardSnapshot({ userId, forceWeatherRefresh: true }),
+      getCompleteDashboardSnapshot({
+        userId,
+        forceWeatherRefresh: true,
+        configOverride: config,
+      }),
       fetchHourPrecipitationMm(config.latitude, config.longitude, ist.dateStr, hourSlot),
     ]);
 

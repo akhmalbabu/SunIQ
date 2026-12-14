@@ -30,6 +30,12 @@ import { MetricCard } from "@/components/MetricCard";
 import { PageLoader } from "@/components/PageLoader";
 import { AutonomousHourlyReportSection } from "@/components/AutonomousHourlyReportSection";
 import { useLiveTelemetry } from "@/components/LiveTelemetryProvider";
+import { useAuth } from "@/components/AuthProvider";
+import {
+  fetchWithClientCache,
+  getClientCache,
+  setClientCache,
+} from "@/lib/client-cache";
 import { mergeLivePointChronological } from "@/lib/live-chart-merge";
 import { shiftIstDate } from "@/lib/time";
 
@@ -142,43 +148,74 @@ function WeatherIcon({ code }: { code: number }) {
   return <Sun className="h-4 w-4 text-amber-500" />;
 }
 
+const DEFAULT_CHAT_MESSAGES: ChatMessage[] = [
+  {
+    id: "welcome",
+    role: "assistant",
+    content: "Ask in English or മലയാളം about your live generation, 264V voltage, weather, or KSEB bill.",
+  },
+];
+
 export default function WeatherAndAiPage() {
+  const { user } = useAuth();
+  const userId = user?.id;
   const { liveData } = useLiveTelemetry();
-  const [data, setData] = useState<WeatherApiResponse | null>(null);
-  const [selectedDate, setSelectedDate] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+
+  const initialSavedDate = getClientCache<string>(userId, "ui:weather:date");
+  const initialCached = getClientCache<WeatherApiResponse>(
+    userId,
+    `weather:${initialSavedDate ?? "today"}`
+  );
+  const initialMessages =
+    getClientCache<ChatMessage[]>(userId, "weather:chat:messages") ??
+    DEFAULT_CHAT_MESSAGES;
+  const initialModel =
+    getClientCache<string>(userId, "weather:chat:model") ?? "gemini-3.8-flash";
+
+  const [data, setData] = useState<WeatherApiResponse | null>(initialCached);
+  const [selectedDate, setSelectedDate] = useState<string | null>(
+    initialSavedDate ?? initialCached?.navigation?.selectedDate ?? null
+  );
+  const [loading, setLoading] = useState(!initialCached);
   const [chartLoading, setChartLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: "welcome",
-      role: "assistant",
-      content: "Ask in English or മലയാളം about your live generation, 264V voltage, weather, or KSEB bill.",
-    },
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [inputText, setInputText] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
-  const [activeModel, setActiveModel] = useState("gemini-3.8-flash");
+  const [activeModel, setActiveModel] = useState(initialModel);
   const [openTechId, setOpenTechId] = useState<string | null>(null);
-  const msgCounterRef = useRef(1);
+  const msgCounterRef = useRef(initialMessages.length + 1);
 
   const loadWeather = useCallback(
     async (options?: { date?: string | null; force?: boolean }) => {
       const targetDate = options?.date ?? null;
       const force = Boolean(options?.force);
+      const cacheKey = `weather:${targetDate ?? "today"}`;
+
       try {
-        if (force) setRefreshing(true);
-        else if (targetDate) setChartLoading(true);
         const query = targetDate ? `?date=${encodeURIComponent(targetDate)}` : "";
-        const res = await fetch(`/api/weather${query}`, {
-          method: force ? "POST" : "GET",
-          cache: "no-store",
-        });
-        if (res.ok) {
-          const json = (await res.json()) as WeatherApiResponse;
+        const json = await fetchWithClientCache<WeatherApiResponse | null>(
+          userId,
+          cacheKey,
+          async () => {
+            const res = await fetch(`/api/weather${query}`, {
+              method: force ? "POST" : "GET",
+              cache: "no-store",
+            });
+            if (!res.ok) return null;
+            return (await res.json()) as WeatherApiResponse;
+          }
+        );
+
+        if (json) {
           setData(json);
           if (json.navigation?.selectedDate) {
+            setClientCache(userId, "ui:weather:date", json.navigation.selectedDate);
+            setClientCache(userId, `weather:${json.navigation.selectedDate}`, json);
+            if (json.navigation.isToday) {
+              setClientCache(userId, "weather:today", json);
+            }
             setSelectedDate(json.navigation.selectedDate);
           }
         }
@@ -188,11 +225,12 @@ export default function WeatherAndAiPage() {
         setRefreshing(false);
       }
     },
-    []
+    [userId]
   );
 
   useEffect(() => {
-    void loadWeather({ force: false });
+    void loadWeather({ date: initialSavedDate, force: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadWeather]);
 
   const sendChat = async (prompt?: string) => {
@@ -209,6 +247,7 @@ export default function WeatherAndAiPage() {
     };
     const nextHistory = [...messages, userMsg];
     setMessages(nextHistory);
+    setClientCache(userId, "weather:chat:messages", nextHistory);
     if (!prompt) setInputText("");
     setChatBusy(true);
 
@@ -227,33 +266,44 @@ export default function WeatherAndAiPage() {
         error?: string;
         technicalInfo?: string;
       };
-      if (json.modelUsed) setActiveModel(json.modelUsed);
+      if (json.modelUsed) {
+        setActiveModel(json.modelUsed);
+        setClientCache(userId, "weather:chat:model", json.modelUsed);
+      }
 
       const replySeq = msgCounterRef.current;
       msgCounterRef.current += 1;
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a-${replySeq}`,
-          role: "assistant",
-          content:
-            json.reply ||
-            json.error ||
-            "Could not reach Gemini AI right now. Check API key in Settings.",
-          technicalInfo: json.technicalInfo,
-        },
-      ]);
+      setMessages((prev) => {
+        const updated: ChatMessage[] = [
+          ...prev,
+          {
+            id: `a-${replySeq}`,
+            role: "assistant",
+            content:
+              json.reply ||
+              json.error ||
+              "Could not reach Gemini AI right now. Check API key in Settings.",
+            technicalInfo: json.technicalInfo,
+          },
+        ];
+        setClientCache(userId, "weather:chat:messages", updated);
+        return updated;
+      });
     } catch {
       const errSeq = msgCounterRef.current;
       msgCounterRef.current += 1;
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a-${errSeq}`,
-          role: "assistant",
-          content: "Network issue reaching AI service.",
-        },
-      ]);
+      setMessages((prev) => {
+        const updated: ChatMessage[] = [
+          ...prev,
+          {
+            id: `a-${errSeq}`,
+            role: "assistant",
+            content: "Network issue reaching AI service.",
+          },
+        ];
+        setClientCache(userId, "weather:chat:messages", updated);
+        return updated;
+      });
     } finally {
       setChatBusy(false);
     }
@@ -349,6 +399,10 @@ export default function WeatherAndAiPage() {
     if (!base) return;
     const next = shiftIstDate(base, deltaDays);
     if (next > maxForecastDate) return;
+    setClientCache(userId, "ui:weather:date", next);
+    const cached = getClientCache<WeatherApiResponse>(userId, `weather:${next}`);
+    if (cached) setData(cached);
+    else setChartLoading(true);
     setSelectedDate(next);
     void loadWeather({ date: next, force: false });
   };
@@ -363,7 +417,10 @@ export default function WeatherAndAiPage() {
 
         <button
           type="button"
-          onClick={() => loadWeather({ date: selectedDate, force: true })}
+          onClick={() => {
+            setRefreshing(true);
+            void loadWeather({ date: selectedDate, force: true });
+          }}
           disabled={refreshing}
           className="liquid-press inline-flex items-center gap-1.5 rounded-xl liquid-subcard px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 disabled:opacity-60"
         >

@@ -12,6 +12,7 @@ import { AuthScreen } from "./AuthScreen";
 import { PlantOnboardingScreen } from "./PlantOnboardingScreen";
 import { LiveTelemetryProvider } from "./LiveTelemetryProvider";
 import { AppShell } from "./AppShell";
+import { clearAllClientCache } from "@/lib/client-cache";
 
 export interface AuthUser {
   id: string;
@@ -96,6 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         credentials: "same-origin",
       });
     } finally {
+      clearAllClientCache();
       setStatus("unauthenticated");
       setUser(null);
       setIsConfigured(false);

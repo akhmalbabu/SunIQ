@@ -2,6 +2,7 @@ import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { SignJWT, jwtVerify } from "jose";
+import type { PlantConfig } from "@prisma/client";
 import { prisma } from "./prisma";
 
 export const SESSION_COOKIE_NAME = "suniq_session";
@@ -108,6 +109,61 @@ export function isPlantConfigured(
       config.deyeAccount?.trim() &&
       (config.deyePasswordHash || config.deyeAccessToken)
   );
+}
+
+export async function getAuthenticatedUserWithConfig(
+  request?: NextRequest
+): Promise<{ user: AuthenticatedUser; config: PlantConfig } | null> {
+  let rawToken: string | undefined;
+  if (request) {
+    rawToken = request.cookies.get(SESSION_COOKIE_NAME)?.value;
+  } else {
+    const store = await cookies();
+    rawToken = store.get(SESSION_COOKIE_NAME)?.value;
+  }
+
+  if (!rawToken) return null;
+  const decoded = await verifySessionToken(rawToken);
+  if (!decoded) return null;
+
+  const row = await prisma.user.findUnique({
+    where: { id: decoded.id },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      plantConfig: true,
+    },
+  });
+  if (!row) return null;
+
+  const config =
+    row.plantConfig ??
+    (await prisma.plantConfig.create({
+      data: { userId: row.id },
+    }));
+
+  return {
+    user: { id: row.id, name: row.name, email: row.email },
+    config,
+  };
+}
+
+export async function requireAuthWithConfig(request?: NextRequest): Promise<
+  | { ok: true; user: AuthenticatedUser; config: PlantConfig }
+  | { ok: false; response: NextResponse }
+> {
+  const result = await getAuthenticatedUserWithConfig(request);
+  if (!result) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: "Unauthorized" },
+        { status: 401, headers: { "Cache-Control": "no-store" } }
+      ),
+    };
+  }
+  return { ok: true, user: result.user, config: result.config };
 }
 
 export async function getAuthenticatedUser(

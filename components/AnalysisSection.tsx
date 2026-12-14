@@ -13,6 +13,12 @@ import {
   YAxis,
 } from "recharts";
 import { ArrowLeft, ArrowRight, BarChart3 } from "lucide-react";
+import { useAuth } from "@/components/AuthProvider";
+import {
+  fetchWithClientCache,
+  getClientCache,
+  setClientCache,
+} from "@/lib/client-cache";
 import { shiftIstDate } from "@/lib/time";
 
 type AnalysisMode = "day" | "month" | "year" | "lifetime";
@@ -56,49 +62,90 @@ function stepMonthYm(ym: string, delta: number): string {
 }
 
 export function AnalysisSection() {
-  const [mode, setMode] = useState<AnalysisMode>("day");
-  const [targets, setTargets] = useState<Record<AnalysisMode, string | null>>({
+  const { user } = useAuth();
+  const userId = user?.id;
+
+  const savedMode = getClientCache<AnalysisMode>(userId, "ui:analysis:mode") ?? "day";
+  const savedTargets = getClientCache<Record<AnalysisMode, string | null>>(
+    userId,
+    "ui:analysis:targets"
+  ) ?? {
     day: null,
     month: null,
     year: null,
     lifetime: "lifetime",
-  });
-  const [data, setData] = useState<AnalysisApiResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  };
+  const initialCached = getClientCache<AnalysisApiResponse>(
+    userId,
+    `analysis:${savedMode}:${savedTargets[savedMode] ?? "current"}`
+  );
+
+  const [mode, setMode] = useState<AnalysisMode>(savedMode);
+  const [targets, setTargets] =
+    useState<Record<AnalysisMode, string | null>>(savedTargets);
+  const [data, setData] = useState<AnalysisApiResponse | null>(initialCached);
+  const [loading, setLoading] = useState(!initialCached);
   const [fetching, setFetching] = useState(false);
 
   const loadAnalysis = useCallback(
-    async (activeMode: AnalysisMode, targetVal: string | null, isSwitch = false) => {
+    async (activeMode: AnalysisMode, targetVal: string | null) => {
+      const cacheKey = `analysis:${activeMode}:${targetVal ?? "current"}`;
       try {
-        if (isSwitch) setFetching(true);
         const params = new URLSearchParams({ mode: activeMode });
         if (targetVal) params.set("target", targetVal);
-        const res = await fetch(`/api/analysis?${params.toString()}`, {
-          cache: "no-store",
-        });
-        if (res.ok) {
-          const json = (await res.json()) as AnalysisApiResponse;
+
+        const json = await fetchWithClientCache<AnalysisApiResponse | null>(
+          userId,
+          cacheKey,
+          async () => {
+            const res = await fetch(`/api/analysis?${params.toString()}`, {
+              cache: "no-store",
+            });
+            if (!res.ok) return null;
+            return (await res.json()) as AnalysisApiResponse;
+          }
+        );
+
+        if (json) {
+          setClientCache(userId, `analysis:${json.mode}:${json.periodKey}`, json);
+          if (!targetVal) {
+            setClientCache(userId, `analysis:${json.mode}:current`, json);
+          }
           setData(json);
-          setTargets((prev) => ({
-            ...prev,
-            [json.mode]: json.periodKey,
-          }));
+          setTargets((prev) => {
+            const next = { ...prev, [json.mode]: json.periodKey };
+            setClientCache(userId, "ui:analysis:targets", next);
+            return next;
+          });
         }
       } finally {
         setLoading(false);
         setFetching(false);
       }
     },
-    []
+    [userId]
   );
 
   useEffect(() => {
-    void loadAnalysis("day", null, false);
+    void loadAnalysis(savedMode, savedTargets[savedMode]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadAnalysis]);
 
   const handleModeChange = (nextMode: AnalysisMode) => {
     setMode(nextMode);
-    void loadAnalysis(nextMode, targets[nextMode], true);
+    setClientCache(userId, "ui:analysis:mode", nextMode);
+    const targetVal = targets[nextMode];
+    const cached = getClientCache<AnalysisApiResponse>(
+      userId,
+      `analysis:${nextMode}:${targetVal ?? "current"}`
+    );
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    } else {
+      setFetching(true);
+    }
+    void loadAnalysis(nextMode, targetVal);
   };
 
   const handleStep = (delta: number) => {
@@ -112,8 +159,22 @@ export function AnalysisSection() {
       nextTarget = String(Number(data.periodKey) + delta);
     }
     if (!nextTarget) return;
-    setTargets((prev) => ({ ...prev, [mode]: nextTarget }));
-    void loadAnalysis(mode, nextTarget, true);
+    setTargets((prev) => {
+      const next = { ...prev, [mode]: nextTarget };
+      setClientCache(userId, "ui:analysis:targets", next);
+      return next;
+    });
+    const cached = getClientCache<AnalysisApiResponse>(
+      userId,
+      `analysis:${mode}:${nextTarget}`
+    );
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    } else {
+      setFetching(true);
+    }
+    void loadAnalysis(mode, nextTarget);
   };
 
   return (

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse, connection } from "next/server";
-import { isPlantConfigured, requireAuth } from "@/lib/auth";
+import { isPlantConfigured, requireAuthWithConfig } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { getWeatherAndSolarForecast } from "@/lib/weather-service";
 import { formatIstDateTime12h, getBillingCycleWindow } from "@/lib/time";
@@ -13,18 +13,14 @@ function maskGeminiKey(key?: string | null): string {
 
 export async function GET(request: NextRequest) {
   await connection();
-  const auth = await requireAuth(request);
+  const auth = await requireAuthWithConfig(request);
   if (!auth.ok) return auth.response;
 
   try {
-    const [config, syncedDaysCount] = await Promise.all([
-      prisma.plantConfig.upsert({
-        where: { userId: auth.user.id },
-        update: {},
-        create: { userId: auth.user.id },
-      }),
-      prisma.dailySummary.count({ where: { userId: auth.user.id } }),
-    ]);
+    const config = auth.config;
+    const syncedDaysCount = await prisma.dailySummary.count({
+      where: { userId: auth.user.id },
+    });
 
     const effectiveKey = config.geminiApiKey?.trim() || "";
     const effectiveBaseUrl =
@@ -81,16 +77,11 @@ export async function GET(request: NextRequest) {
 }
 
 async function handleSaveSettings(request: NextRequest) {
-  const auth = await requireAuth(request);
+  const auth = await requireAuthWithConfig(request);
   if (!auth.ok) return auth.response;
 
   try {
     const body = (await request.json()) as Record<string, unknown>;
-    await prisma.plantConfig.upsert({
-      where: { userId: auth.user.id },
-      update: {},
-      create: { userId: auth.user.id },
-    });
 
     const data: Record<string, unknown> = {};
     if (typeof body.plantName === "string" && body.plantName.trim()) {
@@ -183,15 +174,6 @@ async function handleSaveSettings(request: NextRequest) {
       data,
     });
 
-    // Keep active cycle calibration carriedForwardKwh synced if user edited carriedForwardUnits in Settings
-    if (carriedForwardUnits !== null) {
-      const activeCycle = getBillingCycleWindow(updated.billingResetDay);
-      await prisma.billingCalibration.updateMany({
-        where: { userId: auth.user.id, cycleStart: activeCycle.cycleStart },
-        data: { carriedForwardKwh: updated.carriedForwardUnits },
-      });
-    }
-
     const weatherChanged =
       data.latitude !== undefined ||
       data.longitude !== undefined ||
@@ -199,9 +181,24 @@ async function handleSaveSettings(request: NextRequest) {
       data.panelAzimuth !== undefined ||
       data.capacityKw !== undefined;
 
-    if (weatherChanged) {
-      await getWeatherAndSolarForecast({ userId: auth.user.id, forceRefresh: true });
-    }
+    await Promise.all([
+      carriedForwardUnits !== null
+        ? prisma.billingCalibration.updateMany({
+            where: {
+              userId: auth.user.id,
+              cycleStart: getBillingCycleWindow(updated.billingResetDay).cycleStart,
+            },
+            data: { carriedForwardKwh: updated.carriedForwardUnits },
+          })
+        : Promise.resolve(),
+      weatherChanged
+        ? getWeatherAndSolarForecast({
+            userId: auth.user.id,
+            forceRefresh: true,
+            configOverride: updated,
+          })
+        : Promise.resolve(),
+    ]);
 
     const effectiveKey = updated.geminiApiKey?.trim() || "";
 

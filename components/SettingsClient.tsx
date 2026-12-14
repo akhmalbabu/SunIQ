@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Compass,
@@ -18,6 +18,11 @@ import { PageLoader } from "@/components/PageLoader";
 import { useAuth } from "@/components/AuthProvider";
 import { usePwa } from "@/components/PwaManager";
 import { PlainAlertCard } from "@/components/PlainAlertCard";
+import {
+  fetchWithClientCache,
+  getClientCache,
+  invalidateClientCache,
+} from "@/lib/client-cache";
 
 interface SettingsPayload {
   deyeBaseUrl: string;
@@ -90,47 +95,95 @@ function detectRoofPreset(tilt: number, azimuth: number): string {
 
 export default function SettingsPage() {
   const { user, signOut, refreshAuth } = useAuth();
+  const userId = user?.id;
   const { openInstallModal, isStandalone, isInstalled } = usePwa();
 
-  const [loading, setLoading] = useState(true);
+  const cached = getClientCache<SettingsPayload>(userId, "settings");
+  const dirtyRef = useRef(false);
+
+  const [loading, setLoading] = useState(!cached);
   const [deyeBaseUrl, setDeyeBaseUrl] = useState(
-    "https://india-developer.deyecloud.com/v1.0"
+    cached?.deyeBaseUrl || "https://india-developer.deyecloud.com/v1.0"
   );
-  const [deyeAppId, setDeyeAppId] = useState("");
+  const [deyeAppId, setDeyeAppId] = useState(cached?.deyeAppId ?? "");
   const [deyeAppSecret, setDeyeAppSecret] = useState("");
-  const [hasDeyeAppSecret, setHasDeyeAppSecret] = useState(false);
-  const [maskedDeyeAppSecret, setMaskedDeyeAppSecret] = useState("");
-  const [deyeAccount, setDeyeAccount] = useState("");
+  const [hasDeyeAppSecret, setHasDeyeAppSecret] = useState(
+    Boolean(cached?.hasDeyeAppSecret)
+  );
+  const [maskedDeyeAppSecret, setMaskedDeyeAppSecret] = useState(
+    cached?.maskedDeyeAppSecret || ""
+  );
+  const [deyeAccount, setDeyeAccount] = useState(cached?.deyeAccount ?? "");
   const [deyePassword, setDeyePassword] = useState("");
   const [showDeveloperKeys, setShowDeveloperKeys] = useState(false);
 
-  const [deyeConnected, setDeyeConnected] = useState(false);
-  const [stationId, setStationId] = useState("");
-  const [inverterSn, setInverterSn] = useState("");
-  const [plantStartDate, setPlantStartDate] = useState<string | null>(null);
-  const [lifetimeTotalKwh, setLifetimeTotalKwh] = useState(0);
-  const [syncedDaysCount, setSyncedDaysCount] = useState(0);
-  const [lastSyncedLabel, setLastSyncedLabel] = useState("Awaiting Sync");
+  const [deyeConnected, setDeyeConnected] = useState(
+    Boolean(cached?.deyeConnected)
+  );
+  const [stationId, setStationId] = useState(cached?.stationId ?? "");
+  const [inverterSn, setInverterSn] = useState(cached?.inverterSn ?? "");
+  const [plantStartDate, setPlantStartDate] = useState<string | null>(
+    cached?.plantStartDate ?? null
+  );
+  const [lifetimeTotalKwh, setLifetimeTotalKwh] = useState(
+    cached?.lifetimeTotalKwh ?? 0
+  );
+  const [syncedDaysCount, setSyncedDaysCount] = useState(
+    cached?.syncedDaysCount ?? 0
+  );
+  const [lastSyncedLabel, setLastSyncedLabel] = useState(
+    cached?.lastSyncedLabel || "Awaiting Sync"
+  );
 
-  const [plantName, setPlantName] = useState("My Solar Plant");
-  const [capacityKw, setCapacityKw] = useState("5.0");
-  const [latitude, setLatitude] = useState("10.9647324");
-  const [longitude, setLongitude] = useState("75.9924238");
-  const [panelTilt, setPanelTilt] = useState("12");
-  const [panelAzimuth, setPanelAzimuth] = useState("-15");
-  const [roofPreset, setRoofPreset] = useState("se");
+  const [plantName, setPlantName] = useState(cached?.plantName || "My Solar Plant");
+  const [capacityKw, setCapacityKw] = useState(
+    cached ? String(cached.capacityKw) : "5.0"
+  );
+  const [latitude, setLatitude] = useState(
+    cached ? String(cached.latitude) : "10.9647324"
+  );
+  const [longitude, setLongitude] = useState(
+    cached ? String(cached.longitude) : "75.9924238"
+  );
+  const [panelTilt, setPanelTilt] = useState(
+    cached ? String(cached.panelTilt) : "12"
+  );
+  const [panelAzimuth, setPanelAzimuth] = useState(
+    cached ? String(cached.panelAzimuth) : "-15"
+  );
+  const [roofPreset, setRoofPreset] = useState(
+    cached ? detectRoofPreset(cached.panelTilt, cached.panelAzimuth) : "se"
+  );
 
-  const [voltageWarning, setVoltageWarning] = useState("258");
-  const [voltageThreshold, setVoltageThreshold] = useState("264");
-  const [billingResetDay, setBillingResetDay] = useState("3");
-  const [importTariffInr, setImportTariffInr] = useState("6.5");
-  const [exportTariffInr, setExportTariffInr] = useState("3.2");
-  const [fixedMonthlyChargeInr, setFixedMonthlyChargeInr] = useState("150");
-  const [carriedForwardUnits, setCarriedForwardUnits] = useState("0");
-  const [installationCostInr, setInstallationCostInr] = useState("320000");
+  const [voltageWarning, setVoltageWarning] = useState(
+    cached ? String(cached.voltageWarning) : "258"
+  );
+  const [voltageThreshold, setVoltageThreshold] = useState(
+    cached ? String(cached.voltageThreshold) : "264"
+  );
+  const [billingResetDay, setBillingResetDay] = useState(
+    cached ? String(cached.billingResetDay) : "3"
+  );
+  const [importTariffInr, setImportTariffInr] = useState(
+    cached ? String(cached.importTariffInr) : "6.5"
+  );
+  const [exportTariffInr, setExportTariffInr] = useState(
+    cached ? String(cached.exportTariffInr) : "3.2"
+  );
+  const [fixedMonthlyChargeInr, setFixedMonthlyChargeInr] = useState(
+    cached ? String(cached.fixedMonthlyChargeInr) : "150"
+  );
+  const [carriedForwardUnits, setCarriedForwardUnits] = useState(
+    cached ? String(cached.carriedForwardUnits ?? 0) : "0"
+  );
+  const [installationCostInr, setInstallationCostInr] = useState(
+    cached ? String(cached.installationCostInr) : "320000"
+  );
   const [geminiApiKey, setGeminiApiKey] = useState("");
-  const [hasGeminiKey, setHasGeminiKey] = useState(false);
-  const [maskedGeminiKey, setMaskedGeminiKey] = useState("");
+  const [hasGeminiKey, setHasGeminiKey] = useState(Boolean(cached?.hasGeminiKey));
+  const [maskedGeminiKey, setMaskedGeminiKey] = useState(
+    cached?.maskedGeminiKey || ""
+  );
   const [geminiSaveNotice, setGeminiSaveNotice] = useState<string | null>(null);
 
   const [loginBusy, setLoginBusy] = useState(false);
@@ -145,50 +198,74 @@ export default function SettingsPage() {
     rawDetails?: string;
   } | null>(null);
 
-  const loadSettings = useCallback(async () => {
-    try {
-      const res = await fetch("/api/settings", { cache: "no-store" });
-      if (!res.ok) return;
-      const s = (await res.json()) as SettingsPayload;
-      setDeyeConnected(Boolean(s.deyeConnected));
-      setDeyeBaseUrl(s.deyeBaseUrl);
-      setDeyeAppId(s.deyeAppId);
-      setHasDeyeAppSecret(Boolean(s.hasDeyeAppSecret));
-      setMaskedDeyeAppSecret(s.maskedDeyeAppSecret || "");
-      setDeyeAppSecret("");
-      setDeyeAccount(s.deyeAccount);
-      setStationId(s.stationId);
-      setInverterSn(s.inverterSn);
-      setPlantStartDate(s.plantStartDate);
-      setLifetimeTotalKwh(s.lifetimeTotalKwh);
-      setSyncedDaysCount(s.syncedDaysCount);
-      setLastSyncedLabel(s.lastSyncedLabel);
-      setPlantName(s.plantName);
-      setCapacityKw(String(s.capacityKw));
-      setLatitude(String(s.latitude));
-      setLongitude(String(s.longitude));
-      setPanelTilt(String(s.panelTilt));
-      setPanelAzimuth(String(s.panelAzimuth));
-      setRoofPreset(detectRoofPreset(s.panelTilt, s.panelAzimuth));
-      setVoltageWarning(String(s.voltageWarning));
-      setVoltageThreshold(String(s.voltageThreshold));
-      setBillingResetDay(String(s.billingResetDay));
-      setImportTariffInr(String(s.importTariffInr));
-      setExportTariffInr(String(s.exportTariffInr));
-      setFixedMonthlyChargeInr(String(s.fixedMonthlyChargeInr));
-      setCarriedForwardUnits(String(s.carriedForwardUnits ?? 0));
-      setInstallationCostInr(String(s.installationCostInr));
-      setHasGeminiKey(Boolean(s.hasGeminiKey));
-      setMaskedGeminiKey(s.maskedGeminiKey || "");
-      setGeminiApiKey("");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadSettings = useCallback(
+    async (opts?: { forceApply?: boolean }) => {
+      try {
+        const s = await fetchWithClientCache<SettingsPayload | null>(
+          userId,
+          "settings",
+          async () => {
+            const res = await fetch("/api/settings", { cache: "no-store" });
+            if (!res.ok) return null;
+            return (await res.json()) as SettingsPayload;
+          }
+        );
+        if (!s) return;
+
+        setDeyeConnected(Boolean(s.deyeConnected));
+        setHasDeyeAppSecret(Boolean(s.hasDeyeAppSecret));
+        setMaskedDeyeAppSecret(s.maskedDeyeAppSecret || "");
+        setStationId(s.stationId);
+        setInverterSn(s.inverterSn);
+        setPlantStartDate(s.plantStartDate);
+        setLifetimeTotalKwh(s.lifetimeTotalKwh);
+        setSyncedDaysCount(s.syncedDaysCount);
+        setLastSyncedLabel(s.lastSyncedLabel);
+        setHasGeminiKey(Boolean(s.hasGeminiKey));
+        setMaskedGeminiKey(s.maskedGeminiKey || "");
+
+        if (opts?.forceApply || !dirtyRef.current) {
+          setDeyeBaseUrl(s.deyeBaseUrl);
+          setDeyeAppId(s.deyeAppId);
+          setDeyeAppSecret("");
+          setDeyeAccount(s.deyeAccount);
+          setPlantName(s.plantName);
+          setCapacityKw(String(s.capacityKw));
+          setLatitude(String(s.latitude));
+          setLongitude(String(s.longitude));
+          setPanelTilt(String(s.panelTilt));
+          setPanelAzimuth(String(s.panelAzimuth));
+          setRoofPreset(detectRoofPreset(s.panelTilt, s.panelAzimuth));
+          setVoltageWarning(String(s.voltageWarning));
+          setVoltageThreshold(String(s.voltageThreshold));
+          setBillingResetDay(String(s.billingResetDay));
+          setImportTariffInr(String(s.importTariffInr));
+          setExportTariffInr(String(s.exportTariffInr));
+          setFixedMonthlyChargeInr(String(s.fixedMonthlyChargeInr));
+          setCarriedForwardUnits(String(s.carriedForwardUnits ?? 0));
+          setInstallationCostInr(String(s.installationCostInr));
+          setGeminiApiKey("");
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [userId]
+  );
 
   useEffect(() => {
     void loadSettings();
   }, [loadSettings]);
+
+  const invalidateRelatedCaches = () => {
+    invalidateClientCache(userId, "dashboard:");
+    invalidateClientCache(userId, "billing:");
+    invalidateClientCache(userId, "weather:");
+    invalidateClientCache(userId, "analysis:");
+    invalidateClientCache(userId, "hourly-reports:");
+    invalidateClientCache(userId, "alerts");
+    invalidateClientCache(userId, "settings");
+  };
 
   const handleDeyeLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -221,9 +298,11 @@ export default function SettingsPage() {
       };
 
       if (json.success) {
+        dirtyRef.current = false;
         setDeyePassword("");
         setStatusBanner({ type: "success", title: json.message });
-        await Promise.all([loadSettings(), refreshAuth()]);
+        invalidateRelatedCaches();
+        await Promise.all([loadSettings({ forceApply: true }), refreshAuth()]);
       } else {
         setStatusBanner({
           type: "error",
@@ -278,7 +357,8 @@ export default function SettingsPage() {
           type: "success",
           title: `Synced ${json.syncedDays ?? 0} days since ${startLabel} (${Math.round(json.lifetimeTotalKwh ?? 0).toLocaleString("en-IN")} kWh lifetime).`,
         });
-        await loadSettings();
+        invalidateRelatedCaches();
+        await loadSettings({ forceApply: true });
       } else {
         setStatusBanner({
           type: "error",
@@ -345,6 +425,7 @@ export default function SettingsPage() {
       };
 
       if (res.ok && json.success) {
+        dirtyRef.current = false;
         setHasGeminiKey(Boolean(json.hasGeminiKey));
         setMaskedGeminiKey(json.maskedGeminiKey || "");
         setGeminiApiKey("");
@@ -359,7 +440,8 @@ export default function SettingsPage() {
             ? `Settings & Gemini API Key saved (${json.maskedGeminiKey || "active"}).`
             : "Settings saved.",
         });
-        await Promise.all([loadSettings(), refreshAuth()]);
+        invalidateRelatedCaches();
+        await Promise.all([loadSettings({ forceApply: true }), refreshAuth()]);
       } else {
         setStatusBanner({
           type: "error",
@@ -442,7 +524,13 @@ export default function SettingsPage() {
           </div>
         </div>
 
-        <form onSubmit={handleDeyeLogin} className="space-y-3">
+        <form
+          onSubmit={handleDeyeLogin}
+          onChangeCapture={() => {
+            dirtyRef.current = true;
+          }}
+          className="space-y-3"
+        >
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
@@ -546,7 +634,13 @@ export default function SettingsPage() {
       </section>
 
       {/* 2 & 3. Grid Thresholds, Plant Profile, KSEB Billing & Gemini AI */}
-      <form onSubmit={handleSavePlantSettings} className="space-y-4">
+      <form
+        onSubmit={handleSavePlantSettings}
+        onChangeCapture={() => {
+          dirtyRef.current = true;
+        }}
+        className="space-y-4"
+      >
         <section className="rounded-2xl liquid-card p-3.5 sm:p-5 space-y-3.5">
           <div className="flex items-center gap-2">
             <Compass className="h-4 w-4 text-emerald-600" />

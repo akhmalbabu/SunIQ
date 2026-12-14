@@ -1,7 +1,11 @@
+import type { PlantConfig } from "@prisma/client";
 import { prisma } from "./prisma";
 import { recoverPastDateTelemetryAndAlerts } from "./deye-service";
 import { classifyVoltage } from "./error-translator";
-import { getWeatherAndSolarForecast } from "./weather-service";
+import {
+  getWeatherAndSolarForecast,
+  isWeatherCacheStale,
+} from "./weather-service";
 import { buildCombinedIntradaySeries } from "./telemetry-merge";
 import { calculateKsebBillingAndRoi } from "./billing-service";
 import { buildSmartAdvisorCards } from "./ai-advisor";
@@ -55,17 +59,42 @@ function sanitizeRawJson(raw?: string | null): string | null {
   }
 }
 
+const READING_CHART_SELECT = {
+  timestamp: true,
+  powerW: true,
+  dayEnergyKwh: true,
+  totalEnergyKwh: true,
+  gridVoltageV: true,
+  gridCurrentA: true,
+  gridFrequencyHz: true,
+  dcVoltageV: true,
+  dcCurrentA: true,
+  pv1VoltageV: true,
+  pv1CurrentA: true,
+  pv2VoltageV: true,
+  pv2CurrentA: true,
+  acVoltageV: true,
+  acCurrentA: true,
+  inverterTempC: true,
+  efficiencyPct: true,
+  loggerSignalPct: true,
+  exportPowerW: true,
+  importPowerW: true,
+  consumptionPowerW: true,
+} as const;
+
 export async function getCompleteDashboardSnapshot(options: {
   userId: string;
   date?: string | null;
   forceWeatherRefresh?: boolean;
+  configOverride?: PlantConfig;
+  onWeatherStale?: () => void;
 }) {
   const { userId } = options;
-  const config = await prisma.plantConfig.upsert({
-    where: { userId },
-    update: {},
-    create: { userId },
-  });
+  const config =
+    options.configOverride ??
+    (await prisma.plantConfig.findUnique({ where: { userId } })) ??
+    (await prisma.plantConfig.create({ data: { userId } }));
 
   const ist = getIstParts();
   const todayIst = ist.dateStr;
@@ -84,9 +113,10 @@ export async function getCompleteDashboardSnapshot(options: {
   const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(todayIst);
   const cycleWindow = getBillingCycleWindow(config.billingResetDay);
 
-  // First load weather, latest reading, 1-minute live logs, summaries, and selected day's readings
+  // Execute all dashboard & weather DB reads in a single parallel batch
   const [
-    weather,
+    weatherCacheRow,
+    pastCompletedRows,
     initialSelectedReadings,
     initialSelectedLogs,
     initialTodayReadings,
@@ -102,13 +132,26 @@ export async function getCompleteDashboardSnapshot(options: {
     voltageEvents,
     unreadAlertCount,
     calibration,
+    cycleSummaries,
   ] = await Promise.all([
-    getWeatherAndSolarForecast({ userId, forceRefresh: options.forceWeatherRefresh }),
+    prisma.weatherCache.findUnique({ where: { userId } }),
+    prisma.dailySummary.findMany({
+      where: {
+        userId,
+        isCompleted: true,
+        date: { lt: todayIst },
+        generationKwh: { gt: 3.0 },
+      },
+      select: { date: true, generationKwh: true },
+      orderBy: { date: "desc" },
+      take: 7,
+    }),
     prisma.telemetryReading.findMany({
       where: {
         userId,
         timestamp: { gte: selectedStartUtc, lte: selectedEndUtc },
       },
+      select: READING_CHART_SELECT,
       orderBy: { timestamp: "asc" },
     }),
     prisma.telemetryLog.findMany({
@@ -122,6 +165,7 @@ export async function getCompleteDashboardSnapshot(options: {
             userId,
             timestamp: { gte: todayStartUtc, lte: todayEndUtc },
           },
+          select: READING_CHART_SELECT,
           orderBy: { timestamp: "asc" },
         }),
     isToday
@@ -171,7 +215,27 @@ export async function getCompleteDashboardSnapshot(options: {
     prisma.billingCalibration.findUnique({
       where: { userId_cycleStart: { userId, cycleStart: cycleWindow.cycleStart } },
     }),
+    prisma.dailySummary.findMany({
+      where: {
+        userId,
+        date: { gte: cycleWindow.cycleStart, lte: todayIst },
+      },
+      orderBy: { date: "asc" },
+    }),
   ]);
+
+  if (!options.forceWeatherRefresh && isWeatherCacheStale(weatherCacheRow, config)) {
+    options.onWeatherStale?.();
+  }
+
+  const weather = await getWeatherAndSolarForecast({
+    userId,
+    forceRefresh: options.forceWeatherRefresh,
+    configOverride: config,
+    weatherCacheOverride: weatherCacheRow,
+    pastCompletedOverride: pastCompletedRows,
+    allowStaleCache: !options.forceWeatherRefresh,
+  });
 
   let selectedReadings = initialSelectedReadings;
   const selectedLogs = initialSelectedLogs;
@@ -198,6 +262,7 @@ export async function getCompleteDashboardSnapshot(options: {
     const [freshReadings, freshDay, freshEvents] = await Promise.all([
       prisma.telemetryReading.findMany({
         where: { userId, timestamp: { gte: selectedStartUtc, lte: selectedEndUtc } },
+        select: READING_CHART_SELECT,
         orderBy: { timestamp: "asc" },
       }),
       prisma.dailySummary.findUnique({ where: { userId_date: { userId, date: requestedDate } } }),
@@ -223,15 +288,6 @@ export async function getCompleteDashboardSnapshot(options: {
   const monthSummaries = selectedYearDaily.filter((d) =>
     d.date.startsWith(selectedMonthPrefix)
   );
-
-  // Cycle summaries for KSEB 3rd-of-month billing (always active cycle)
-  const cycleSummaries = await prisma.dailySummary.findMany({
-    where: {
-      userId,
-      date: { gte: cycleWindow.cycleStart, lte: todayIst },
-    },
-    orderBy: { date: "asc" },
-  });
 
   // Live Real-Time Electrical Telemetry (prefer freshest between 1-min TelemetryLog and TelemetryReading)
   const useFreshLog =

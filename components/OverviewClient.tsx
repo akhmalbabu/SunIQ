@@ -27,6 +27,12 @@ import {
   CombinedSolarChart,
 } from "@/components/CombinedSolarChart";
 import { useLiveTelemetry } from "@/components/LiveTelemetryProvider";
+import { useAuth } from "@/components/AuthProvider";
+import {
+  fetchWithClientCache,
+  getClientCache,
+  setClientCache,
+} from "@/lib/client-cache";
 import { mergeLivePointChronological } from "@/lib/live-chart-merge";
 import { shiftIstDate } from "@/lib/time";
 
@@ -141,10 +147,21 @@ function formatLivePower(watts: number): string {
 }
 
 export default function OverviewClient() {
+  const { user } = useAuth();
+  const userId = user?.id;
   const { liveData, refreshLive } = useLiveTelemetry();
-  const [data, setData] = useState<DashboardSnapshot | null>(null);
-  const selectedDateRef = useRef<string | null>(null);
-  const [loading, setLoading] = useState(true);
+
+  const initialSavedDate = getClientCache<string>(userId, "ui:overview:date");
+  const initialCachedSnapshot = getClientCache<DashboardSnapshot>(
+    userId,
+    `dashboard:${initialSavedDate ?? "today"}`
+  );
+
+  const [data, setData] = useState<DashboardSnapshot | null>(initialCachedSnapshot);
+  const selectedDateRef = useRef<string | null>(
+    initialSavedDate ?? initialCachedSnapshot?.navigation.selectedDate ?? null
+  );
+  const [loading, setLoading] = useState(!initialCachedSnapshot);
   const [dateBusy, setDateBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [techOpen, setTechOpen] = useState(false);
@@ -153,20 +170,40 @@ export default function OverviewClient() {
   const fetchDashboard = useCallback(
     async (opts?: { targetDate?: string | null; forceRefresh?: boolean; isDateSwitch?: boolean }) => {
       try {
+        const dt = opts?.targetDate ?? selectedDateRef.current;
+        const cacheKey = `dashboard:${dt ?? "today"}`;
+        const cached = !opts?.forceRefresh ? getClientCache<DashboardSnapshot>(userId, cacheKey) : null;
+        if (cached && opts?.isDateSwitch) {
+          setData(cached);
+        }
+
         if (opts?.forceRefresh) setRefreshing(true);
-        if (opts?.isDateSwitch) setDateBusy(true);
+        else if (opts?.isDateSwitch && !cached) setDateBusy(true);
 
         const params = new URLSearchParams();
-        const dt = opts?.targetDate ?? selectedDateRef.current;
         if (dt) params.set("date", dt);
         if (opts?.forceRefresh) params.set("refresh", "1");
 
         const query = params.toString();
         const url = query ? `/api/dashboard?${query}` : "/api/dashboard";
-        const res = await fetch(url, { cache: "no-store" });
-        if (res.ok) {
-          const json = (await res.json()) as DashboardSnapshot;
+
+        const json = await fetchWithClientCache<DashboardSnapshot | null>(
+          userId,
+          cacheKey,
+          async () => {
+            const res = await fetch(url, { cache: "no-store" });
+            if (!res.ok) return null;
+            return (await res.json()) as DashboardSnapshot;
+          }
+        );
+
+        if (json) {
           selectedDateRef.current = json.navigation.selectedDate;
+          setClientCache(userId, "ui:overview:date", json.navigation.selectedDate);
+          setClientCache(userId, `dashboard:${json.navigation.selectedDate}`, json);
+          if (json.navigation.isToday) {
+            setClientCache(userId, "dashboard:today", json);
+          }
           setData(json);
         }
         if (opts?.forceRefresh) {
@@ -178,7 +215,7 @@ export default function OverviewClient() {
         setRefreshing(false);
       }
     },
-    [refreshLive]
+    [refreshLive, userId]
   );
 
   useEffect(() => {
@@ -196,6 +233,7 @@ export default function OverviewClient() {
     const nextDate = shiftIstDate(data.navigation.selectedDate, deltaDays);
     if (nextDate > data.navigation.todayDate) return;
     selectedDateRef.current = nextDate;
+    setClientCache(userId, "ui:overview:date", nextDate);
     void fetchDashboard({ targetDate: nextDate, isDateSwitch: true });
   };
 

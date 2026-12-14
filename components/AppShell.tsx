@@ -24,6 +24,12 @@ import { useTheme } from "./ThemeProvider";
 import { usePwa } from "./PwaManager";
 import { PlainAlertCard } from "./PlainAlertCard";
 import { useIsMounted } from "@/lib/use-mounted";
+import {
+  fetchWithClientCache,
+  getClientCache,
+  getClientCacheAgeMs,
+  setClientCache,
+} from "@/lib/client-cache";
 
 interface AlertItem {
   id: string;
@@ -38,6 +44,16 @@ interface AlertItem {
   isRead: boolean;
 }
 
+interface AlertsPayload {
+  alerts: AlertItem[];
+  unreadCount: number;
+}
+
+interface HeaderSettingsMeta {
+  deyeConnected?: boolean;
+  plantName?: string;
+}
+
 const NAV_ITEMS = [
   { href: "/", label: "Home", icon: LayoutDashboard },
   { href: "/weather", label: "Weather", icon: CloudSun },
@@ -49,87 +65,89 @@ const NAV_ITEMS = [
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const { theme, toggleTheme } = useTheme();
-  const { plantName: authPlantName } = useAuth();
+  const { user, plantName: authPlantName } = useAuth();
+  const userId = user?.id;
   const { isInstalled, openInstallModal } = usePwa();
 
+  const cachedAlerts = getClientCache<AlertsPayload>(userId, "alerts");
+  const cachedSettings = getClientCache<HeaderSettingsMeta>(userId, "settings");
+
   const [alertsOpen, setAlertsOpen] = useState(false);
-  const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [unreadCount, setUnreadCount] = useState(0);
-  const [deyeConnected, setDeyeConnected] = useState(false);
-  const [plantName, setPlantName] = useState(authPlantName || "My Solar Plant");
+  const [alerts, setAlerts] = useState<AlertItem[]>(cachedAlerts?.alerts ?? []);
+  const [unreadCount, setUnreadCount] = useState(cachedAlerts?.unreadCount ?? 0);
+  const [deyeConnected, setDeyeConnected] = useState(
+    Boolean(cachedSettings?.deyeConnected)
+  );
+  const [plantName, setPlantName] = useState(
+    cachedSettings?.plantName || authPlantName || "My Solar Plant"
+  );
   const mounted = useIsMounted();
 
-  const loadHeaderState = useCallback(async () => {
-    try {
-      const [alRes, setRes] = await Promise.all([
-        fetch("/api/alerts", { cache: "no-store" }),
-        fetch("/api/settings", { cache: "no-store" }),
-      ]);
-      if (alRes.ok) {
-        const alJson = (await alRes.json()) as {
-          alerts: AlertItem[];
-          unreadCount: number;
-        };
-        setAlerts(alJson.alerts ?? []);
-        setUnreadCount(alJson.unreadCount ?? 0);
-      }
-      if (setRes.ok) {
-        const stJson = (await setRes.json()) as {
-          deyeConnected?: boolean;
-          plantName?: string;
-        };
-        setDeyeConnected(Boolean(stJson.deyeConnected));
-        if (stJson.plantName) setPlantName(stJson.plantName);
-      }
-    } catch {
-      // ignore transient poll failures
-    }
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    const syncHeader = async () => {
+  const loadHeaderState = useCallback(
+    async (opts?: { forceAlerts?: boolean }) => {
       try {
-        const [alRes, setRes] = await Promise.all([
-          fetch("/api/alerts", { cache: "no-store" }),
-          fetch("/api/settings", { cache: "no-store" }),
+        const shouldFetchAlerts =
+          Boolean(opts?.forceAlerts) ||
+          getClientCacheAgeMs(userId, "alerts") > 30_000;
+        const shouldFetchSettings =
+          getClientCacheAgeMs(userId, "settings") > 30_000;
+
+        if (!shouldFetchAlerts && !shouldFetchSettings) return;
+
+        const [alJson, stJson] = await Promise.all([
+          shouldFetchAlerts
+            ? fetchWithClientCache<AlertsPayload | null>(
+                userId,
+                "alerts",
+                async () => {
+                  const res = await fetch("/api/alerts", { cache: "no-store" });
+                  if (!res.ok) return null;
+                  return (await res.json()) as AlertsPayload;
+                }
+              )
+            : Promise.resolve(null),
+          shouldFetchSettings
+            ? fetchWithClientCache<HeaderSettingsMeta | null>(
+                userId,
+                "settings",
+                async () => {
+                  const res = await fetch("/api/settings", { cache: "no-store" });
+                  if (!res.ok) return null;
+                  return (await res.json()) as HeaderSettingsMeta;
+                }
+              )
+            : Promise.resolve(null),
         ]);
-        if (!active) return;
-        if (alRes.ok) {
-          const alJson = (await alRes.json()) as {
-            alerts: AlertItem[];
-            unreadCount: number;
-          };
+
+        if (alJson) {
           setAlerts(alJson.alerts ?? []);
           setUnreadCount(alJson.unreadCount ?? 0);
         }
-        if (setRes.ok) {
-          const stJson = (await setRes.json()) as {
-            deyeConnected?: boolean;
-            plantName?: string;
-          };
+        if (stJson) {
           setDeyeConnected(Boolean(stJson.deyeConnected));
           if (stJson.plantName) setPlantName(stJson.plantName);
         }
       } catch {
         // ignore transient poll failures
       }
-    };
+    },
+    [userId]
+  );
 
+  useEffect(() => {
     const timer = setTimeout(() => {
-      void syncHeader();
+      void loadHeaderState();
     }, 0);
     const id = setInterval(() => {
       if (document.visibilityState === "visible") {
-        void syncHeader();
+        void loadHeaderState();
       }
     }, 60_000);
     return () => {
-      active = false;
       clearTimeout(timer);
       clearInterval(id);
     };
-  }, [pathname]);
+  }, [pathname, loadHeaderState]);
 
   const markAllRead = async () => {
     const res = await fetch("/api/alerts", {
@@ -138,8 +156,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       body: JSON.stringify({ markAllRead: true }),
     });
     if (res.ok) {
-      setAlerts((prev) => prev.map((a) => ({ ...a, isRead: true })));
+      const nextAlerts = alerts.map((a) => ({ ...a, isRead: true }));
+      setAlerts(nextAlerts);
       setUnreadCount(0);
+      setClientCache(userId, "alerts", { alerts: nextAlerts, unreadCount: 0 });
     }
   };
 
@@ -150,8 +170,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       body: JSON.stringify({ id, isRead: true }),
     });
     if (res.ok) {
-      setAlerts((prev) => prev.map((a) => (a.id === id ? { ...a, isRead: true } : a)));
-      setUnreadCount((c) => Math.max(0, c - 1));
+      const nextAlerts = alerts.map((a) =>
+        a.id === id ? { ...a, isRead: true } : a
+      );
+      const nextUnread = Math.max(0, unreadCount - 1);
+      setAlerts(nextAlerts);
+      setUnreadCount(nextUnread);
+      setClientCache(userId, "alerts", {
+        alerts: nextAlerts,
+        unreadCount: nextUnread,
+      });
     }
   };
 
@@ -214,7 +242,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => {
-                void loadHeaderState();
+                void loadHeaderState({ forceAlerts: true });
                 setAlertsOpen(true);
               }}
               aria-label="Notifications"

@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse, connection } from "next/server";
-import { prisma } from "@/lib/prisma";
-import { isPlantConfigured, requireAuth } from "@/lib/auth";
+import { isPlantConfigured, requireAuthWithConfig } from "@/lib/auth";
 
 export async function GET(request: NextRequest) {
   await connection();
-  const auth = await requireAuth(request);
+  const auth = await requireAuthWithConfig(request);
   if (!auth.ok) {
     return NextResponse.json(
       { authenticated: false, error: "Unauthorized" },
@@ -12,17 +11,13 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const config = await prisma.plantConfig.findUnique({
-    where: { userId: auth.user.id },
-  });
-
   return NextResponse.json(
     {
       authenticated: true,
       user: auth.user,
-      isConfigured: isPlantConfigured(config),
-      deyeConnected: Boolean(config?.deyeAccessToken && config?.stationId),
-      plantName: config?.plantName ?? "My Solar Plant",
+      isConfigured: isPlantConfigured(auth.config),
+      deyeConnected: Boolean(auth.config.deyeAccessToken && auth.config.stationId),
+      plantName: auth.config.plantName ?? "My Solar Plant",
     },
     { headers: { "Cache-Control": "no-store" } }
   );

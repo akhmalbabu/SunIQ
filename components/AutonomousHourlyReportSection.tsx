@@ -11,6 +11,12 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
+import { useAuth } from "@/components/AuthProvider";
+import {
+  fetchWithClientCache,
+  getClientCache,
+  setClientCache,
+} from "@/lib/client-cache";
 import { formatIstDateFull, getIstParts, shiftIstDate } from "@/lib/time";
 import type { HourlyAiReportDto } from "@/lib/autonomous-hourly-ai";
 
@@ -22,31 +28,47 @@ interface HourlyReportsResponse {
 }
 
 export function AutonomousHourlyReportSection() {
-  const [selectedDate, setSelectedDate] = useState<string>(
-    () => getIstParts().dateStr
+  const { user } = useAuth();
+  const userId = user?.id;
+  const fallbackToday = getIstParts().dateStr;
+  const initialDate =
+    getClientCache<string>(userId, "ui:hourly-reports:date") ?? fallbackToday;
+  const initialCached = getClientCache<HourlyReportsResponse>(
+    userId,
+    `hourly-reports:${initialDate}`
   );
-  const [todayIst, setTodayIst] = useState<string>(() => getIstParts().dateStr);
-  const [reports, setReports] = useState<HourlyAiReportDto[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+
+  const [selectedDate, setSelectedDate] = useState<string>(initialDate);
+  const [todayIst, setTodayIst] = useState<string>(
+    initialCached?.todayIst ?? fallbackToday
+  );
+  const [reports, setReports] = useState<HourlyAiReportDto[]>(
+    initialCached?.reports ?? []
+  );
+  const [loading, setLoading] = useState<boolean>(!initialCached);
   const [runningManual, setRunningManual] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    fetch(`/api/hourly-reports?date=${encodeURIComponent(selectedDate)}`, {
-      cache: "no-store",
+    const cacheKey = `hourly-reports:${selectedDate}`;
+    const hasCached = Boolean(getClientCache<HourlyReportsResponse>(userId, cacheKey));
+
+    fetchWithClientCache<HourlyReportsResponse>(userId, cacheKey, async () => {
+      const res = await fetch(
+        `/api/hourly-reports?date=${encodeURIComponent(selectedDate)}`,
+        { cache: "no-store" }
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as HourlyReportsResponse;
     })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return (await res.json()) as HourlyReportsResponse;
-      })
       .then((data) => {
         if (!active) return;
         setTodayIst(data.todayIst);
         setReports(data.reports ?? []);
       })
       .catch(() => {
-        if (!active) return;
+        if (!active || hasCached) return;
         setReports([]);
       })
       .finally(() => {
@@ -56,10 +78,21 @@ export function AutonomousHourlyReportSection() {
     return () => {
       active = false;
     };
-  }, [selectedDate]);
+  }, [selectedDate, userId]);
 
   function handleDateStep(nextDate: string) {
-    setLoading(true);
+    setClientCache(userId, "ui:hourly-reports:date", nextDate);
+    const cached = getClientCache<HourlyReportsResponse>(
+      userId,
+      `hourly-reports:${nextDate}`
+    );
+    if (cached) {
+      setTodayIst(cached.todayIst);
+      setReports(cached.reports ?? []);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     setStatusMessage(null);
     setSelectedDate(nextDate);
   }
@@ -86,6 +119,15 @@ export function AutonomousHourlyReportSection() {
       if (!res.ok) {
         setStatusMessage(json.error ?? "റിപ്പോർട്ട് തയ്യാറാക്കാൻ കഴിഞ്ഞില്ല.");
         return;
+      }
+      if (json.dateStr && json.todayIst && Array.isArray(json.reports)) {
+        setClientCache(userId, `hourly-reports:${json.dateStr}`, {
+          dateStr: json.dateStr,
+          todayIst: json.todayIst,
+          isToday: json.dateStr === json.todayIst,
+          reports: json.reports,
+        });
+        setClientCache(userId, "ui:hourly-reports:date", json.dateStr);
       }
       if (json.dateStr) setSelectedDate(json.dateStr);
       if (json.todayIst) setTodayIst(json.todayIst);

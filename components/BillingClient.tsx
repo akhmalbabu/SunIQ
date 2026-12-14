@@ -17,6 +17,13 @@ import {
 } from "lucide-react";
 import { MetricCard } from "@/components/MetricCard";
 import { PageLoader } from "@/components/PageLoader";
+import { useAuth } from "@/components/AuthProvider";
+import {
+  fetchWithClientCache,
+  getClientCache,
+  invalidateClientCache,
+  setClientCache,
+} from "@/lib/client-cache";
 import { useIsMounted } from "@/lib/use-mounted";
 
 interface BillingApiResponse {
@@ -97,9 +104,18 @@ function formatDateNice(ymd: string): string {
 }
 
 export default function BillingAndRoiPage() {
-  const [data, setData] = useState<BillingApiResponse | null>(null);
-  const [cycleOffset, setCycleOffset] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const { user } = useAuth();
+  const userId = user?.id;
+
+  const initialOffset = getClientCache<number>(userId, "ui:billing:offset") ?? 0;
+  const initialCached = getClientCache<BillingApiResponse>(
+    userId,
+    `billing:offset:${initialOffset}`
+  );
+
+  const [data, setData] = useState<BillingApiResponse | null>(initialCached);
+  const [cycleOffset, setCycleOffset] = useState(initialOffset);
+  const [loading, setLoading] = useState(!initialCached);
   const [switchingCycle, setSwitchingCycle] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const mounted = useIsMounted();
@@ -110,24 +126,34 @@ export default function BillingAndRoiPage() {
   const [noteVal, setNoteVal] = useState("");
   const [savingCal, setSavingCal] = useState(false);
 
-  const loadBilling = useCallback(async (offset: number, isSwitch = false) => {
-    try {
-      if (isSwitch) setSwitchingCycle(true);
-      const res = await fetch(`/api/billing?offset=${offset}`, {
-        cache: "no-store",
-      });
-      if (res.ok) {
-        const json = (await res.json()) as BillingApiResponse;
-        setData(json);
+  const loadBilling = useCallback(
+    async (offset: number) => {
+      const cacheKey = `billing:offset:${offset}`;
+      try {
+        const json = await fetchWithClientCache<BillingApiResponse | null>(
+          userId,
+          cacheKey,
+          async () => {
+            const res = await fetch(`/api/billing?offset=${offset}`, {
+              cache: "no-store",
+            });
+            if (!res.ok) return null;
+            return (await res.json()) as BillingApiResponse;
+          }
+        );
+        if (json) {
+          setData(json);
+        }
+      } finally {
+        setLoading(false);
+        setSwitchingCycle(false);
       }
-    } finally {
-      setLoading(false);
-      setSwitchingCycle(false);
-    }
-  }, []);
+    },
+    [userId]
+  );
 
   useEffect(() => {
-    void loadBilling(cycleOffset, false);
+    void loadBilling(cycleOffset);
   }, [cycleOffset, loadBilling]);
 
   const openModal = () => {
@@ -155,8 +181,11 @@ export default function BillingAndRoiPage() {
         }),
       });
       if (res.ok) {
+        invalidateClientCache(userId, "billing:");
+        invalidateClientCache(userId, "dashboard:");
         setModalOpen(false);
-        await loadBilling(cycleOffset, true);
+        setSwitchingCycle(true);
+        await loadBilling(cycleOffset);
       }
     } finally {
       setSavingCal(false);
@@ -206,8 +235,14 @@ export default function BillingAndRoiPage() {
             type="button"
             onClick={() => {
               const nextOffset = cycleOffset - 1;
+              setClientCache(userId, "ui:billing:offset", nextOffset);
+              const cached = getClientCache<BillingApiResponse>(
+                userId,
+                `billing:offset:${nextOffset}`
+              );
+              if (cached) setData(cached);
+              else setSwitchingCycle(true);
               setCycleOffset(nextOffset);
-              void loadBilling(nextOffset, true);
             }}
             disabled={switchingCycle || cycleOffset <= -36}
             className="liquid-press inline-flex items-center gap-1 rounded-lg liquid-subcard disabled:opacity-40 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-zinc-200 shrink-0"
@@ -226,8 +261,14 @@ export default function BillingAndRoiPage() {
             type="button"
             onClick={() => {
               const nextOffset = Math.min(0, cycleOffset + 1);
+              setClientCache(userId, "ui:billing:offset", nextOffset);
+              const cached = getClientCache<BillingApiResponse>(
+                userId,
+                `billing:offset:${nextOffset}`
+              );
+              if (cached) setData(cached);
+              else setSwitchingCycle(true);
               setCycleOffset(nextOffset);
-              void loadBilling(nextOffset, true);
             }}
             disabled={switchingCycle || cycleOffset >= 0}
             className="liquid-press inline-flex items-center gap-1 rounded-lg liquid-subcard disabled:opacity-40 disabled:pointer-events-none px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-zinc-200 shrink-0"

@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import type { PlantConfig } from "@prisma/client";
 import { prisma } from "./prisma";
 import {
   classifyVoltage,
@@ -18,6 +19,41 @@ import {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runInBatches<T>(
+  items: T[],
+  batchSize: number,
+  worker: (item: T) => Promise<unknown>
+): Promise<void> {
+  for (let i = 0; i < items.length; i += batchSize) {
+    await Promise.all(items.slice(i, i + batchSize).map((item) => worker(item)));
+  }
+}
+
+const bgSyncCooldownMap = new Map<string, number>();
+const bgSyncInFlightMap = new Map<string, Promise<void>>();
+const BG_SYNC_COOLDOWN_MS = 3 * 60 * 1000;
+
+export function syncDeyeDataInBackground(userId: string): Promise<void> {
+  const existing = bgSyncInFlightMap.get(userId);
+  if (existing) return existing;
+
+  const now = Date.now();
+  const lastAttempt = bgSyncCooldownMap.get(userId) ?? 0;
+  if (now - lastAttempt < BG_SYNC_COOLDOWN_MS) {
+    return Promise.resolve();
+  }
+  bgSyncCooldownMap.set(userId, now);
+
+  const job = syncDeyeData(userId, { backfill: false })
+    .then(() => undefined)
+    .catch(() => undefined)
+    .finally(() => {
+      bgSyncInFlightMap.delete(userId);
+    });
+  bgSyncInFlightMap.set(userId, job);
+  return job;
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
@@ -208,12 +244,14 @@ async function authenticateWithDeye(params: {
   }
 }
 
-async function ensureValidDeyeToken(userId: string) {
-  const config = await prisma.plantConfig.upsert({
-    where: { userId },
-    update: {},
-    create: { userId },
-  });
+async function ensureValidDeyeToken(
+  userId: string,
+  configOverride?: PlantConfig
+) {
+  const config =
+    configOverride ??
+    (await prisma.plantConfig.findUnique({ where: { userId } })) ??
+    (await prisma.plantConfig.create({ data: { userId } }));
 
   if (
     config.deyeAccessToken &&
@@ -806,20 +844,24 @@ export async function loginAndSyncDeye(
 
   // Clean ONLY this user's records if their linked Deye account changed
   if (existing.deyeAccount && existing.deyeAccount !== account) {
-    await prisma.telemetryReading.deleteMany({ where: { userId } });
-    await prisma.telemetryLog.deleteMany({ where: { userId } });
-    await prisma.dailySummary.deleteMany({ where: { userId } });
-    await prisma.monthlySummary.deleteMany({ where: { userId } });
-    await prisma.yearlySummary.deleteMany({ where: { userId } });
-    await prisma.voltageEvent.deleteMany({ where: { userId } });
-    await prisma.inverterAlert.deleteMany({ where: { userId } });
+    await Promise.all([
+      prisma.telemetryReading.deleteMany({ where: { userId } }),
+      prisma.telemetryLog.deleteMany({ where: { userId } }),
+      prisma.dailySummary.deleteMany({ where: { userId } }),
+      prisma.monthlySummary.deleteMany({ where: { userId } }),
+      prisma.yearlySummary.deleteMany({ where: { userId } }),
+      prisma.voltageEvent.deleteMany({ where: { userId } }),
+      prisma.inverterAlert.deleteMany({ where: { userId } }),
+    ]);
   } else {
-    await prisma.telemetryReading.deleteMany({ where: { userId, source: "mock" } });
-    await prisma.dailySummary.deleteMany({ where: { userId, source: "mock" } });
-    await prisma.monthlySummary.deleteMany({ where: { userId, source: "mock" } });
-    await prisma.yearlySummary.deleteMany({ where: { userId, source: "mock" } });
-    await prisma.voltageEvent.deleteMany({ where: { userId, source: "mock" } });
-    await prisma.inverterAlert.deleteMany({ where: { userId, source: "mock" } });
+    await Promise.all([
+      prisma.telemetryReading.deleteMany({ where: { userId, source: "mock" } }),
+      prisma.dailySummary.deleteMany({ where: { userId, source: "mock" } }),
+      prisma.monthlySummary.deleteMany({ where: { userId, source: "mock" } }),
+      prisma.yearlySummary.deleteMany({ where: { userId, source: "mock" } }),
+      prisma.voltageEvent.deleteMany({ where: { userId, source: "mock" } }),
+      prisma.inverterAlert.deleteMany({ where: { userId, source: "mock" } }),
+    ]);
   }
 
   await prisma.plantConfig.update({
@@ -1526,8 +1568,10 @@ async function ingestIntradayPointsForDate(params: {
   for (const b of sortedBuckets) {
     if (b.powerW > peakPowerW) peakPowerW = b.powerW;
     if (b.gridVoltageV > peakVoltageV) peakVoltageV = b.gridVoltageV;
+  }
 
-    await prisma.telemetryReading.upsert({
+  await runInBatches(sortedBuckets, 12, (b) =>
+    prisma.telemetryReading.upsert({
       where: {
         userId_timestamp: {
           userId: params.userId,
@@ -1576,9 +1620,9 @@ async function ingestIntradayPointsForDate(params: {
         consumptionPowerW: b.consumptionPowerW,
         source: "deye",
       },
-    });
-    count++;
-  }
+    })
+  );
+  count = sortedBuckets.length;
 
   rawVoltageSamples.sort((a, b) => a.ts.getTime() - b.ts.getTime());
   await scanAndPersistVoltageAndTripEpisodes({
@@ -1650,12 +1694,30 @@ export async function recoverPastDateTelemetryAndAlerts(
   const stationIdNum = Number(config.stationId);
   const stationIdPayload = Number.isNaN(stationIdNum) ? config.stationId! : stationIdNum;
 
-  const res = await fetchDeyeIntradayForDate(userId, dateStr);
+  const [res, existingDay, syncedAlerts] = await Promise.all([
+    fetchDeyeIntradayForDate(userId, dateStr),
+    prisma.dailySummary.findUnique({
+      where: { userId_date: { userId, date: dateStr } },
+    }),
+    (async () => {
+      if (!config.inverterSn) return 0;
+      const startSec = Math.floor(makeIstDate(dateStr, 0, 0, 0).getTime() / 1000) - 3600;
+      const endSec = Math.min(Math.floor(Date.now() / 1000), startSec + 48 * 3600);
+      if (endSec <= startSec) return 0;
+      return syncDeyeAlertsWindow({
+        userId,
+        baseUrl,
+        deviceSn: config.inverterSn,
+        token,
+        warningV: config.voltageWarning,
+        thresholdV: config.voltageThreshold,
+        startSec,
+        endSec,
+      });
+    })(),
+  ]);
 
   // Also recover DailySummary if missing for that date
-  const existingDay = await prisma.dailySummary.findUnique({
-    where: { userId_date: { userId, date: dateStr } },
-  });
   if (!existingDay) {
     const dailyResp = await postDeyeJson(
       `${baseUrl}/station/history`,
@@ -1716,27 +1778,6 @@ export async function recoverPastDateTelemetryAndAlerts(
           isCompleted: dateStr < getIstParts().dateStr,
           source: "deye",
         },
-      });
-    }
-  }
-
-  let syncedAlerts = 0;
-  if (config.inverterSn) {
-    const startSec = Math.floor(makeIstDate(dateStr, 0, 0, 0).getTime() / 1000) - 3600;
-    const endSec = Math.min(
-      Math.floor(Date.now() / 1000),
-      startSec + 48 * 3600
-    );
-    if (endSec > startSec) {
-      syncedAlerts = await syncDeyeAlertsWindow({
-        userId,
-        baseUrl,
-        deviceSn: config.inverterSn,
-        token,
-        warningV: config.voltageWarning,
-        thresholdV: config.voltageThreshold,
-        startSec,
-        endSec,
       });
     }
   }
@@ -1834,17 +1875,16 @@ export async function syncDeyeData(
         },
       }),
       recordMinuteTelemetryLog(userId, live, nowIst.dateStr, nowIst.hour, nowIst.minute),
+      detectAndStoreVoltageEvent({
+        userId,
+        timestamp: roundedLiveTs,
+        gridVoltageV: live.gridVoltageV,
+        powerW: live.powerW,
+        warningV: config.voltageWarning,
+        thresholdV: config.voltageThreshold,
+        source: "deye",
+      }),
     ]);
-
-    await detectAndStoreVoltageEvent({
-      userId,
-      timestamp: roundedLiveTs,
-      gridVoltageV: live.gridVoltageV,
-      powerW: live.powerW,
-      warningV: config.voltageWarning,
-      thresholdV: config.voltageThreshold,
-      source: "deye",
-    });
 
     const todayIst = getIstParts().dateStr;
     let syncedPoints = 1;
@@ -1971,48 +2011,53 @@ export async function syncDeyeData(
         },
         token
       );
-      for (const item of extractHistoryItems(yearlyResp.json)) {
-        const y =
-          Number(item.year ?? 0) ||
-          (item.dateTime ? getIstParts(new Date(Number(item.dateTime) * 1000)).year : 0);
-        if (!y) continue;
-        const yearStr = String(y);
-        const gen = Number(item.generationValue ?? item.generation ?? 0);
-        const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
-        const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
-        const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
-        const savings = computeEnergySavingsInr(
-          gen,
-          exp,
-          imp,
-          config.importTariffInr,
-          config.exportTariffInr
-        );
-        yearlyTotalSum += gen;
+      const yearlyOps = extractHistoryItems(yearlyResp.json)
+        .map((item) => {
+          const y =
+            Number(item.year ?? 0) ||
+            (item.dateTime ? getIstParts(new Date(Number(item.dateTime) * 1000)).year : 0);
+          if (!y) return null;
+          const yearStr = String(y);
+          const gen = Number(item.generationValue ?? item.generation ?? 0);
+          const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
+          const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
+          const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
+          const savings = computeEnergySavingsInr(
+            gen,
+            exp,
+            imp,
+            config.importTariffInr,
+            config.exportTariffInr
+          );
+          yearlyTotalSum += gen;
+          return { yearStr, gen, exp, imp, use, savings };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
 
-        await prisma.yearlySummary.upsert({
-          where: { userId_year: { userId, year: yearStr } },
+      await runInBatches(yearlyOps, 12, (row) =>
+        prisma.yearlySummary.upsert({
+          where: { userId_year: { userId, year: row.yearStr } },
           update: {
-            generationKwh: Number(gen.toFixed(2)),
-            exportKwh: Number(exp.toFixed(2)),
-            importKwh: Number(imp.toFixed(2)),
-            consumptionKwh: Number(use.toFixed(2)),
-            savingsInr: savings,
+            generationKwh: Number(row.gen.toFixed(2)),
+            exportKwh: Number(row.exp.toFixed(2)),
+            importKwh: Number(row.imp.toFixed(2)),
+            consumptionKwh: Number(row.use.toFixed(2)),
+            savingsInr: row.savings,
             source: "deye",
           },
           create: {
             userId,
-            year: yearStr,
-            generationKwh: Number(gen.toFixed(2)),
-            exportKwh: Number(exp.toFixed(2)),
-            importKwh: Number(imp.toFixed(2)),
-            consumptionKwh: Number(use.toFixed(2)),
-            savingsInr: savings,
+            year: row.yearStr,
+            generationKwh: Number(row.gen.toFixed(2)),
+            exportKwh: Number(row.exp.toFixed(2)),
+            importKwh: Number(row.imp.toFixed(2)),
+            consumptionKwh: Number(row.use.toFixed(2)),
+            savingsInr: row.savings,
             source: "deye",
           },
-        });
-        syncedYears++;
-      }
+        })
+      );
+      syncedYears += yearlyOps.length;
 
       // 3b. Monthly history (granularity: 3) in <= 12-month chunks
       const monthChunks = buildMonthChunks(
@@ -2032,52 +2077,57 @@ export async function syncDeyeData(
           },
           token
         );
-        for (const item of extractHistoryItems(mResp.json)) {
-          const year = Number(item.year ?? 0);
-          const month = Number(item.month ?? 0);
-          let ym = "";
-          if (year && month) {
-            ym = `${year}-${String(month).padStart(2, "0")}`;
-          } else if (item.dateTime) {
-            ym = getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr.slice(0, 7);
-          }
-          if (!ym) continue;
+        const monthlyOps = extractHistoryItems(mResp.json)
+          .map((item) => {
+            const year = Number(item.year ?? 0);
+            const month = Number(item.month ?? 0);
+            let ym = "";
+            if (year && month) {
+              ym = `${year}-${String(month).padStart(2, "0")}`;
+            } else if (item.dateTime) {
+              ym = getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr.slice(0, 7);
+            }
+            if (!ym) return null;
 
-          const gen = Number(item.generationValue ?? item.generation ?? 0);
-          const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
-          const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
-          const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
-          const savings = computeEnergySavingsInr(
-            gen,
-            exp,
-            imp,
-            config.importTariffInr,
-            config.exportTariffInr
-          );
+            const gen = Number(item.generationValue ?? item.generation ?? 0);
+            const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
+            const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
+            const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
+            const savings = computeEnergySavingsInr(
+              gen,
+              exp,
+              imp,
+              config.importTariffInr,
+              config.exportTariffInr
+            );
+            return { ym, gen, exp, imp, use, savings };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
 
-          await prisma.monthlySummary.upsert({
-            where: { userId_yearMonth: { userId, yearMonth: ym } },
+        await runInBatches(monthlyOps, 12, (row) =>
+          prisma.monthlySummary.upsert({
+            where: { userId_yearMonth: { userId, yearMonth: row.ym } },
             update: {
-              generationKwh: Number(gen.toFixed(2)),
-              exportKwh: Number(exp.toFixed(2)),
-              importKwh: Number(imp.toFixed(2)),
-              consumptionKwh: Number(use.toFixed(2)),
-              savingsInr: savings,
+              generationKwh: Number(row.gen.toFixed(2)),
+              exportKwh: Number(row.exp.toFixed(2)),
+              importKwh: Number(row.imp.toFixed(2)),
+              consumptionKwh: Number(row.use.toFixed(2)),
+              savingsInr: row.savings,
               source: "deye",
             },
             create: {
               userId,
-              yearMonth: ym,
-              generationKwh: Number(gen.toFixed(2)),
-              exportKwh: Number(exp.toFixed(2)),
-              importKwh: Number(imp.toFixed(2)),
-              consumptionKwh: Number(use.toFixed(2)),
-              savingsInr: savings,
+              yearMonth: row.ym,
+              generationKwh: Number(row.gen.toFixed(2)),
+              exportKwh: Number(row.exp.toFixed(2)),
+              importKwh: Number(row.imp.toFixed(2)),
+              consumptionKwh: Number(row.use.toFixed(2)),
+              savingsInr: row.savings,
               source: "deye",
             },
-          });
-          syncedMonths++;
-        }
+          })
+        );
+        syncedMonths += monthlyOps.length;
       }
 
       // 3c. Daily history (granularity: 2) sequentially in <= 30-day chunks from startDate -> today
@@ -2095,55 +2145,60 @@ export async function syncDeyeData(
           token
         );
 
-        for (const item of extractHistoryItems(dailyResp.json)) {
-          const year = Number(item.year ?? 0);
-          const month = Number(item.month ?? 0);
-          const day = Number(item.day ?? 0);
-          let dateStr = "";
-          if (year && month && day) {
-            dateStr = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-          } else if (item.dateTime) {
-            dateStr = getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr;
-          }
-          if (!dateStr) continue;
+        const dailyOps = extractHistoryItems(dailyResp.json)
+          .map((item) => {
+            const year = Number(item.year ?? 0);
+            const month = Number(item.month ?? 0);
+            const day = Number(item.day ?? 0);
+            let dateStr = "";
+            if (year && month && day) {
+              dateStr = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+            } else if (item.dateTime) {
+              dateStr = getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr;
+            }
+            if (!dateStr) return null;
 
-          const gen = Number(item.generationValue ?? item.generation ?? 0);
-          const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
-          const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
-          const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
-          const savings = computeEnergySavingsInr(
-            gen,
-            exp,
-            imp,
-            config.importTariffInr,
-            config.exportTariffInr
-          );
+            const gen = Number(item.generationValue ?? item.generation ?? 0);
+            const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
+            const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
+            const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
+            const savings = computeEnergySavingsInr(
+              gen,
+              exp,
+              imp,
+              config.importTariffInr,
+              config.exportTariffInr
+            );
+            return { dateStr, gen, exp, imp, use, savings };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
 
-          await prisma.dailySummary.upsert({
-            where: { userId_date: { userId, date: dateStr } },
+        await runInBatches(dailyOps, 12, (row) =>
+          prisma.dailySummary.upsert({
+            where: { userId_date: { userId, date: row.dateStr } },
             update: {
-              generationKwh: Number(gen.toFixed(2)),
-              exportKwh: Number(exp.toFixed(2)),
-              importKwh: Number(imp.toFixed(2)),
-              consumptionKwh: Number(use.toFixed(2)),
-              savingsInr: savings,
-              isCompleted: dateStr < todayIst,
+              generationKwh: Number(row.gen.toFixed(2)),
+              exportKwh: Number(row.exp.toFixed(2)),
+              importKwh: Number(row.imp.toFixed(2)),
+              consumptionKwh: Number(row.use.toFixed(2)),
+              savingsInr: row.savings,
+              isCompleted: row.dateStr < todayIst,
               source: "deye",
             },
             create: {
               userId,
-              date: dateStr,
-              generationKwh: Number(gen.toFixed(2)),
-              exportKwh: Number(exp.toFixed(2)),
-              importKwh: Number(imp.toFixed(2)),
-              consumptionKwh: Number(use.toFixed(2)),
-              savingsInr: savings,
-              isCompleted: dateStr < todayIst,
+              date: row.dateStr,
+              generationKwh: Number(row.gen.toFixed(2)),
+              exportKwh: Number(row.exp.toFixed(2)),
+              importKwh: Number(row.imp.toFixed(2)),
+              consumptionKwh: Number(row.use.toFixed(2)),
+              savingsInr: row.savings,
+              isCompleted: row.dateStr < todayIst,
               source: "deye",
             },
-          });
-          syncedDays++;
-        }
+          })
+        );
+        syncedDays += dailyOps.length;
       }
     }
 
@@ -2429,21 +2484,45 @@ function buildLivePayloadFromMetrics(params: {
 
 async function buildFallbackLivePayload(
   userId: string,
-  stale: boolean
+  stale: boolean,
+  configOverride?: PlantConfig
 ): Promise<LiveTelemetryPayload> {
   const ist = getIstParts();
   const [config, latestLog, latestReading, todaySummary] = await Promise.all([
-    prisma.plantConfig.upsert({
-      where: { userId },
-      update: {},
-      create: { userId },
-    }),
+    configOverride
+      ? Promise.resolve(configOverride)
+      : prisma.plantConfig.findUnique({ where: { userId } }).then(
+          (row) => row ?? prisma.plantConfig.create({ data: { userId } })
+        ),
     prisma.telemetryLog.findFirst({
       where: { userId, dateStr: ist.dateStr },
       orderBy: { minuteKey: "desc" },
     }),
     prisma.telemetryReading.findFirst({
       where: { userId },
+      select: {
+        timestamp: true,
+        powerW: true,
+        dayEnergyKwh: true,
+        totalEnergyKwh: true,
+        gridVoltageV: true,
+        gridCurrentA: true,
+        gridFrequencyHz: true,
+        dcVoltageV: true,
+        dcCurrentA: true,
+        pv1VoltageV: true,
+        pv1CurrentA: true,
+        pv2VoltageV: true,
+        pv2CurrentA: true,
+        acVoltageV: true,
+        acCurrentA: true,
+        inverterTempC: true,
+        efficiencyPct: true,
+        loggerSignalPct: true,
+        exportPowerW: true,
+        importPowerW: true,
+        consumptionPowerW: true,
+      },
       orderBy: { timestamp: "desc" },
     }),
     prisma.dailySummary.findUnique({ where: { userId_date: { userId, date: ist.dateStr } } }),
@@ -2495,7 +2574,7 @@ async function buildFallbackLivePayload(
 
 export async function fetchLiveDeyeTelemetry(
   userId: string,
-  options?: { bypassCache?: boolean }
+  options?: { bypassCache?: boolean; configOverride?: PlantConfig }
 ): Promise<LiveTelemetryPayload> {
   const cache = getLiveCacheState(userId);
   const nowMs = Date.now();
@@ -2514,9 +2593,9 @@ export async function fetchLiveDeyeTelemetry(
 
   const run = async (): Promise<LiveTelemetryPayload> => {
     try {
-      let tokenCheck = await ensureValidDeyeToken(userId);
+      let tokenCheck = await ensureValidDeyeToken(userId, options?.configOverride);
       if (!tokenCheck.ok) {
-        const fb = await buildFallbackLivePayload(userId, true);
+        const fb = await buildFallbackLivePayload(userId, true, tokenCheck.config);
         cache.fetchedAtMs = Date.now();
         cache.payload = fb;
         return fb;
@@ -2546,7 +2625,7 @@ export async function fetchLiveDeyeTelemetry(
       }
 
       if (!config.stationId) {
-        const fb = await buildFallbackLivePayload(userId, true);
+        const fb = await buildFallbackLivePayload(userId, true, config);
         cache.fetchedAtMs = Date.now();
         cache.payload = fb;
         return fb;
@@ -2554,6 +2633,7 @@ export async function fetchLiveDeyeTelemetry(
 
       const stationIdNum = Number(config.stationId);
       const stationIdPayload = Number.isNaN(stationIdNum) ? config.stationId : stationIdNum;
+      const initialIstDate = getIstParts().dateStr;
 
       const fetchPair = async (tok: string) =>
         Promise.all([
@@ -2572,7 +2652,15 @@ export async function fetchLiveDeyeTelemetry(
               }),
         ]);
 
-      let [stLatestResp, devLatestResp] = await fetchPair(token);
+      const [[initialStLatestResp, initialDevLatestResp], existingDay] = await Promise.all([
+        fetchPair(token),
+        prisma.dailySummary.findUnique({
+          where: { userId_date: { userId, date: initialIstDate } },
+        }),
+      ]);
+
+      let stLatestResp = initialStLatestResp;
+      let devLatestResp = initialDevLatestResp;
 
       // Handle unexpected early token expiry from Deye Cloud by refreshing token once
       const tokenExpired =
@@ -2600,7 +2688,7 @@ export async function fetchLiveDeyeTelemetry(
         : false;
 
       if (!stationOk && !deviceOk) {
-        const fb = await buildFallbackLivePayload(userId, true);
+        const fb = await buildFallbackLivePayload(userId, true, config);
         cache.fetchedAtMs = Date.now();
         cache.payload = fb;
         return fb;
@@ -2610,15 +2698,15 @@ export async function fetchLiveDeyeTelemetry(
       const now = new Date();
       const ist = getIstParts(now);
 
-      // Record clean 1-minute bucketed snapshot keyed by IST date + HH:mm
-      await recordMinuteTelemetryLog(userId, live, ist.dateStr, ist.hour, ist.minute);
-
       // Update TelemetryReading only when inverter collection minute or primary metrics change
       const roundedLiveTs = new Date(
         Math.floor(live.timestamp.getTime() / 60_000) * 60_000
       );
       const writeKey = `${roundedLiveTs.getTime()}_${live.powerW}_${live.gridVoltageV}_${live.dayEnergyKwh}`;
-      const dbUpdates: Promise<unknown>[] = [];
+      const dbUpdates: Promise<unknown>[] = [
+        // Record clean 1-minute bucketed snapshot keyed by IST date + HH:mm in parallel with summary updates
+        recordMinuteTelemetryLog(userId, live, ist.dateStr, ist.hour, ist.minute),
+      ];
 
       if (cache.lastReadingWriteKey !== writeKey) {
         cache.lastReadingWriteKey = writeKey;
@@ -2659,9 +2747,6 @@ export async function fetchLiveDeyeTelemetry(
         );
       }
 
-      const existingDay = await prisma.dailySummary.findUnique({
-        where: { userId_date: { userId, date: ist.dateStr } },
-      });
       if (
         !existingDay ||
         live.dayEnergyKwh > existingDay.generationKwh ||
@@ -2721,9 +2806,7 @@ export async function fetchLiveDeyeTelemetry(
         );
       }
 
-      if (dbUpdates.length > 0) {
-        await Promise.all(dbUpdates);
-      }
+      await Promise.all(dbUpdates);
 
       const payload = buildLivePayloadFromMetrics({
         ok: true,

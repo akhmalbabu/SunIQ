@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
-import { requireAuth } from "@/lib/auth";
-import { prisma } from "@/lib/prisma";
+import { requireAuthWithConfig } from "@/lib/auth";
 import { getCompleteDashboardSnapshot } from "@/lib/dashboard-service";
 
 interface ChatMessageInput {
@@ -33,7 +32,7 @@ function extractReadableGeminiError(err: unknown): {
 }
 
 export async function POST(request: NextRequest) {
-  const auth = await requireAuth(request);
+  const auth = await requireAuthWithConfig(request);
   if (!auth.ok) return auth.response;
 
   try {
@@ -50,12 +49,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const [plantConfig, snapshot] = await Promise.all([
-      prisma.plantConfig.findUnique({ where: { userId: auth.user.id } }),
-      getCompleteDashboardSnapshot({ userId: auth.user.id }),
-    ]);
-
-    const apiKey = (plantConfig?.geminiApiKey || "").trim();
+    const plantConfig = auth.config;
+    const apiKey = (plantConfig.geminiApiKey || "").trim();
 
     if (!apiKey) {
       return NextResponse.json(
@@ -67,6 +62,11 @@ export async function POST(request: NextRequest) {
         { status: 200, headers: { "Cache-Control": "no-store" } }
       );
     }
+
+    const snapshot = await getCompleteDashboardSnapshot({
+      userId: auth.user.id,
+      configOverride: plantConfig,
+    });
 
     const liveContext = {
       plant: {

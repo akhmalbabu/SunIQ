@@ -1,3 +1,4 @@
+import type { PlantConfig } from "@prisma/client";
 import { prisma } from "./prisma";
 import { fetchDeyeIntradayForDate } from "./deye-service";
 import { mergeActualMinuteMap } from "./telemetry-merge";
@@ -44,16 +45,25 @@ function formatMonthLabel(ym: string): string {
   return `${MONTH_NAMES[m - 1]} ${y}`;
 }
 
+const ANALYSIS_READING_SELECT = {
+  timestamp: true,
+  powerW: true,
+  dayEnergyKwh: true,
+  exportPowerW: true,
+  importPowerW: true,
+  gridVoltageV: true,
+} as const;
+
 export async function getAnalysisSnapshot(
   userId: string,
   mode: AnalysisMode,
-  target?: string | null
+  target?: string | null,
+  options?: { configOverride?: PlantConfig }
 ): Promise<AnalysisResponse> {
-  const config = await prisma.plantConfig.upsert({
-    where: { userId },
-    update: {},
-    create: { userId },
-  });
+  const config =
+    options?.configOverride ??
+    (await prisma.plantConfig.findUnique({ where: { userId } })) ??
+    (await prisma.plantConfig.create({ data: { userId } }));
 
   const todayIst = getIstParts().dateStr;
   const currentYm = todayIst.slice(0, 7);
@@ -73,6 +83,7 @@ export async function getAnalysisSnapshot(
     const [initialReadings, logs, daySummary] = await Promise.all([
       prisma.telemetryReading.findMany({
         where: { userId, timestamp: { gte: startUtc, lte: endUtc } },
+        select: ANALYSIS_READING_SELECT,
         orderBy: { timestamp: "asc" },
       }),
       prisma.telemetryLog.findMany({
@@ -88,6 +99,7 @@ export async function getAnalysisSnapshot(
       if (res.count > 0) {
         readings = await prisma.telemetryReading.findMany({
           where: { userId, timestamp: { gte: startUtc, lte: endUtc } },
+          select: ANALYSIS_READING_SELECT,
           orderBy: { timestamp: "asc" },
         });
       }

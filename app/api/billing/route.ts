@@ -1,17 +1,25 @@
-import { NextRequest, NextResponse, connection } from "next/server";
-import { requireAuth } from "@/lib/auth";
+import { NextRequest, NextResponse, after, connection } from "next/server";
+import { requireAuthWithConfig } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { getCompleteDashboardSnapshot } from "@/lib/dashboard-service";
 import { calculateKsebBillingAndRoi } from "@/lib/billing-service";
+import { syncDeyeDataInBackground } from "@/lib/deye-service";
+import {
+  getWeatherAndSolarForecast,
+  isWeatherCacheStale,
+  refreshWeatherCacheInBackground,
+} from "@/lib/weather-service";
 import {
   formatIstDateTime12h,
   getBillingCycleWindowByOffset,
+  getIstParts,
   shiftIstDate,
 } from "@/lib/time";
 
+const BG_STALE_MS = 3 * 60 * 1000;
+
 export async function GET(request: NextRequest) {
   await connection();
-  const auth = await requireAuth(request);
+  const auth = await requireAuthWithConfig(request);
   if (!auth.ok) return auth.response;
 
   try {
@@ -24,13 +32,22 @@ export async function GET(request: NextRequest) {
       ? Math.min(0, Math.max(-36, Math.round(rawOffset)))
       : 0;
 
-    const snapshot = await getCompleteDashboardSnapshot({ userId: auth.user.id });
+    const config = auth.config;
+    const todayIst = getIstParts().dateStr;
     const cycleWindow = getBillingCycleWindowByOffset(
-      snapshot.config.billingResetDay,
+      config.billingResetDay,
       cycleOffset
     );
 
-    const [calibration, cycleDays] = await Promise.all([
+    const [
+      calibration,
+      cycleDays,
+      allLifetimeDailyAgg,
+      allLifetimeYearlyAgg,
+      latestReading,
+      weatherCacheRow,
+      pastCompletedRows,
+    ] = await Promise.all([
       prisma.billingCalibration.findUnique({
         where: {
           userId_cycleStart: {
@@ -49,69 +66,139 @@ export async function GET(request: NextRequest) {
         },
         orderBy: { date: "desc" },
       }),
+      prisma.dailySummary.aggregate({
+        where: { userId: auth.user.id },
+        _sum: { generationKwh: true, savingsInr: true },
+      }),
+      prisma.yearlySummary.aggregate({
+        where: { userId: auth.user.id },
+        _sum: { generationKwh: true, savingsInr: true },
+      }),
+      prisma.telemetryReading.findFirst({
+        where: { userId: auth.user.id },
+        select: { totalEnergyKwh: true },
+        orderBy: { timestamp: "desc" },
+      }),
+      cycleWindow.isCurrentCycle
+        ? prisma.weatherCache.findUnique({ where: { userId: auth.user.id } })
+        : Promise.resolve(null),
+      cycleWindow.isCurrentCycle
+        ? prisma.dailySummary.findMany({
+            where: {
+              userId: auth.user.id,
+              isCompleted: true,
+              date: { lt: todayIst },
+              generationKwh: { gt: 3.0 },
+            },
+            select: { date: true, generationKwh: true },
+            orderBy: { date: "desc" },
+            take: 7,
+          })
+        : Promise.resolve([]),
     ]);
 
-    let billing = snapshot.billing;
-    if (!cycleWindow.isCurrentCycle || calibration) {
-      const rawCycleGen = cycleDays.reduce((s, d) => s + d.generationKwh, 0);
-      const rawCycleExport = cycleDays.reduce((s, d) => s + d.exportKwh, 0);
-      const rawCycleImport = cycleDays.reduce((s, d) => s + d.importKwh, 0);
-      const avgDailyConsumption =
-        cycleDays.length > 0
-          ? cycleDays.reduce((s, d) => s + d.consumptionKwh, 0) / cycleDays.length
-          : 14.5;
+    const weather = cycleWindow.isCurrentCycle
+      ? await getWeatherAndSolarForecast({
+          userId: auth.user.id,
+          configOverride: config,
+          weatherCacheOverride: weatherCacheRow,
+          pastCompletedOverride: pastCompletedRows,
+          allowStaleCache: true,
+        })
+      : null;
 
-      let forecastRemainingGen = 0;
-      if (cycleWindow.isCurrentCycle) {
-        const forecastMap = new Map(
-          snapshot.weather.forecast7Days.map((f) => [f.date, f.predictedKwh])
-        );
-        const avgForecastDaily =
-          snapshot.weather.forecast7Days.length > 0
-            ? snapshot.weather.forecast7Days.reduce(
-                (s, f) => s + f.predictedKwh,
-                0
-              ) / snapshot.weather.forecast7Days.length
-            : snapshot.config.capacityKw * 4.5;
-        for (let offset = 1; offset <= cycleWindow.daysRemaining; offset++) {
-          const dStr = shiftIstDate(cycleWindow.todayIst, offset);
-          forecastRemainingGen += forecastMap.get(dStr) ?? avgForecastDaily;
-        }
-      }
+    const weatherStale =
+      cycleWindow.isCurrentCycle && isWeatherCacheStale(weatherCacheRow, config);
+    const hasDeyeCreds = Boolean(config.deyeAccessToken || config.deyeAccount);
+    const deyeStale =
+      hasDeyeCreds &&
+      (!config.lastSyncedAt ||
+        Date.now() - config.lastSyncedAt.getTime() >= BG_STALE_MS);
 
-      billing = calculateKsebBillingAndRoi({
-        cycleGenerationKwh: rawCycleGen,
-        cycleExportKwh: calibration ? calibration.ksebExportKwh : rawCycleExport,
-        cycleImportKwh: calibration ? calibration.ksebImportKwh : rawCycleImport,
-        carriedForwardKwh: calibration
-          ? calibration.carriedForwardKwh
-          : cycleWindow.isCurrentCycle
-          ? snapshot.config.carriedForwardUnits
-          : 0,
-        importTariffInr: snapshot.config.importTariffInr,
-        exportTariffInr: snapshot.config.exportTariffInr,
-        fixedMonthlyChargeInr: snapshot.config.fixedMonthlyChargeInr,
-        installationCostInr: snapshot.config.installationCostInr,
-        lifetimeGenerationKwh: snapshot.overview.row5.lifetimeAnchorKwh,
-        lifetimeSavingsInr: snapshot.overview.row5.totalSavedInr,
-        forecastRemainingGenerationKwh: forecastRemainingGen,
-        avgDailyConsumptionKwh: avgDailyConsumption,
-        billingResetDay: snapshot.config.billingResetDay,
-        cycleWindow,
-        calibrationNote: calibration?.note ?? null,
-        calibratedAt: calibration?.calibratedAt ?? null,
+    if (weatherStale || deyeStale) {
+      const userId = auth.user.id;
+      after(async () => {
+        await Promise.all([
+          weatherStale
+            ? refreshWeatherCacheInBackground(config)
+            : Promise.resolve(),
+          deyeStale ? syncDeyeDataInBackground(userId) : Promise.resolve(),
+        ]);
       });
     }
+
+    const rawCycleGen = cycleDays.reduce((s, d) => s + d.generationKwh, 0);
+    const rawCycleExport = cycleDays.reduce((s, d) => s + d.exportKwh, 0);
+    const rawCycleImport = cycleDays.reduce((s, d) => s + d.importKwh, 0);
+    const avgDailyConsumption =
+      cycleDays.length > 0
+        ? cycleDays.reduce((s, d) => s + d.consumptionKwh, 0) / cycleDays.length
+        : 14.5;
+
+    let forecastRemainingGen = 0;
+    if (cycleWindow.isCurrentCycle && weather) {
+      const forecastMap = new Map(
+        weather.forecast7Days.map((f) => [f.date, f.predictedKwh])
+      );
+      const avgForecastDaily =
+        weather.forecast7Days.length > 0
+          ? weather.forecast7Days.reduce((s, f) => s + f.predictedKwh, 0) /
+            weather.forecast7Days.length
+          : config.capacityKw * 4.5;
+      for (let offset = 1; offset <= cycleWindow.daysRemaining; offset++) {
+        const dStr = shiftIstDate(cycleWindow.todayIst, offset);
+        forecastRemainingGen += forecastMap.get(dStr) ?? avgForecastDaily;
+      }
+    }
+
+    const effectiveUnitValue =
+      config.importTariffInr * 0.4 + config.exportTariffInr * 0.6;
+    const lifetimeAnchorKwh = Math.max(
+      config.lifetimeTotalKwh,
+      latestReading?.totalEnergyKwh ?? 0,
+      allLifetimeYearlyAgg._sum.generationKwh ?? 0,
+      allLifetimeDailyAgg._sum.generationKwh ?? 0
+    );
+    const totalSavedInr = Math.round(
+      Math.max(
+        allLifetimeYearlyAgg._sum.savingsInr ?? 0,
+        allLifetimeDailyAgg._sum.savingsInr ?? 0,
+        lifetimeAnchorKwh * effectiveUnitValue
+      )
+    );
+
+    const billing = calculateKsebBillingAndRoi({
+      cycleGenerationKwh: rawCycleGen,
+      cycleExportKwh: calibration ? calibration.ksebExportKwh : rawCycleExport,
+      cycleImportKwh: calibration ? calibration.ksebImportKwh : rawCycleImport,
+      carriedForwardKwh: calibration
+        ? calibration.carriedForwardKwh
+        : cycleWindow.isCurrentCycle
+        ? config.carriedForwardUnits
+        : 0,
+      importTariffInr: config.importTariffInr,
+      exportTariffInr: config.exportTariffInr,
+      fixedMonthlyChargeInr: config.fixedMonthlyChargeInr,
+      installationCostInr: config.installationCostInr,
+      lifetimeGenerationKwh: lifetimeAnchorKwh,
+      lifetimeSavingsInr: totalSavedInr,
+      forecastRemainingGenerationKwh: forecastRemainingGen,
+      avgDailyConsumptionKwh: avgDailyConsumption,
+      billingResetDay: config.billingResetDay,
+      cycleWindow,
+      calibrationNote: calibration?.note ?? null,
+      calibratedAt: calibration?.calibratedAt ?? null,
+    });
 
     return NextResponse.json(
       {
         billing,
         tariffs: {
-          importTariffInr: snapshot.config.importTariffInr,
-          exportTariffInr: snapshot.config.exportTariffInr,
-          fixedMonthlyChargeInr: snapshot.config.fixedMonthlyChargeInr,
-          carriedForwardUnits: snapshot.config.carriedForwardUnits,
-          billingResetDay: snapshot.config.billingResetDay,
+          importTariffInr: config.importTariffInr,
+          exportTariffInr: config.exportTariffInr,
+          fixedMonthlyChargeInr: config.fixedMonthlyChargeInr,
+          carriedForwardUnits: config.carriedForwardUnits,
+          billingResetDay: config.billingResetDay,
         },
         calibration: calibration
           ? {
@@ -142,7 +229,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const auth = await requireAuth(request);
+  const auth = await requireAuthWithConfig(request);
   if (!auth.ok) return auth.response;
 
   try {
@@ -154,12 +241,7 @@ export async function POST(request: NextRequest) {
       note?: string;
     };
 
-    const config = await prisma.plantConfig.upsert({
-      where: { userId: auth.user.id },
-      update: {},
-      create: { userId: auth.user.id },
-    });
-
+    const config = auth.config;
     const rawOffset = Number(body.cycleOffset ?? 0);
     const cycleOffset = Number.isFinite(rawOffset)
       ? Math.min(0, Math.max(-36, Math.round(rawOffset)))
@@ -173,38 +255,39 @@ export async function POST(request: NextRequest) {
     const ksebExportKwh = Math.max(0, Number(body.ksebExportKwh ?? 0));
     const carriedForwardKwh = Math.max(0, Number(body.carriedForwardKwh ?? 0));
 
-    await prisma.billingCalibration.upsert({
-      where: {
-        userId_cycleStart: {
+    await Promise.all([
+      prisma.billingCalibration.upsert({
+        where: {
+          userId_cycleStart: {
+            userId: auth.user.id,
+            cycleStart: window.cycleStart,
+          },
+        },
+        update: {
+          cycleEnd: window.cycleEnd,
+          ksebImportKwh,
+          ksebExportKwh,
+          carriedForwardKwh,
+          note: body.note?.trim() || "Manual KSEB meter calibration",
+          calibratedAt: new Date(),
+        },
+        create: {
           userId: auth.user.id,
           cycleStart: window.cycleStart,
+          cycleEnd: window.cycleEnd,
+          ksebImportKwh,
+          ksebExportKwh,
+          carriedForwardKwh,
+          note: body.note?.trim() || "Manual KSEB meter calibration",
         },
-      },
-      update: {
-        cycleEnd: window.cycleEnd,
-        ksebImportKwh,
-        ksebExportKwh,
-        carriedForwardKwh,
-        note: body.note?.trim() || "Manual KSEB meter calibration",
-        calibratedAt: new Date(),
-      },
-      create: {
-        userId: auth.user.id,
-        cycleStart: window.cycleStart,
-        cycleEnd: window.cycleEnd,
-        ksebImportKwh,
-        ksebExportKwh,
-        carriedForwardKwh,
-        note: body.note?.trim() || "Manual KSEB meter calibration",
-      },
-    });
-
-    if (window.isCurrentCycle) {
-      await prisma.plantConfig.update({
-        where: { userId: auth.user.id },
-        data: { carriedForwardUnits: carriedForwardKwh },
-      });
-    }
+      }),
+      window.isCurrentCycle
+        ? prisma.plantConfig.update({
+            where: { userId: auth.user.id },
+            data: { carriedForwardUnits: carriedForwardKwh },
+          })
+        : Promise.resolve(),
+    ]);
 
     return NextResponse.json(
       { success: true, cycleStart: window.cycleStart, cycleEnd: window.cycleEnd },
