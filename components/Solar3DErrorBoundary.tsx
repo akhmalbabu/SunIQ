@@ -4,18 +4,17 @@ import React from "react";
 import { Activity, AlertTriangle, Home, Sun, UtilityPole, Zap } from "lucide-react";
 
 export interface PowerFlowFallbackData {
+  hasExternalCt: boolean;
   pvDcW: number;
   inverterAcW: number;
-  homeLoadW: number;
-  isEstimatedLoad: boolean;
+  homeLoadW: number | null;
   exportW: number;
   importW: number;
   gridVoltageV: number;
   voltageThresholdV: number;
   dayEnergyKwh: number;
   efficiencyPct: number;
-  primaryPanels: number;
-  secondaryPanels: number;
+  layoutSummary: string;
   seasonLabel: string;
   elevationDeg: number;
   azimuthDeg: number;
@@ -30,7 +29,7 @@ export function PowerFlow2DFallback({
   reason?: string;
 }) {
   const isExporting = data.exportW > 0;
-  const isImporting = data.importW > 0 && !isExporting;
+  const isImporting = data.hasExternalCt && data.importW > 0 && !isExporting;
   const fmtPower = (w: number) =>
     w >= 1000 ? `${(w / 1000).toFixed(2)} kW` : `${Math.round(w)} W`;
 
@@ -56,11 +55,17 @@ export function PowerFlow2DFallback({
         </div>
       )}
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+      <div
+        className={`grid gap-2.5 ${
+          data.hasExternalCt
+            ? "grid-cols-2 lg:grid-cols-4"
+            : "grid-cols-1 sm:grid-cols-3"
+        }`}
+      >
         <div className="rounded-xl liquid-subcard p-3">
           <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-zinc-400">
             <Sun className="h-3.5 w-3.5 text-amber-500" />
-            <span>Solar Array ({data.primaryPanels}+{data.secondaryPanels})</span>
+            <span>Solar Array ({data.layoutSummary})</span>
           </div>
           <div className="mt-1 text-base font-bold tabular-nums text-slate-900 dark:text-zinc-50">
             {fmtPower(data.pvDcW)}
@@ -83,28 +88,30 @@ export function PowerFlow2DFallback({
           </div>
         </div>
 
-        <div className="rounded-xl liquid-subcard p-3">
-          <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-zinc-400">
-            <Home className="h-3.5 w-3.5 text-orange-500" />
-            <span>Home Load {data.isEstimatedLoad ? "(Est.)" : ""}</span>
+        {data.hasExternalCt && data.homeLoadW !== null && (
+          <div className="rounded-xl liquid-subcard p-3">
+            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-zinc-400">
+              <Home className="h-3.5 w-3.5 text-orange-500" />
+              <span>Home Load</span>
+            </div>
+            <div className="mt-1 text-base font-bold tabular-nums text-slate-900 dark:text-zinc-50">
+              {fmtPower(data.homeLoadW)}
+            </div>
+            <div className="text-[10px] text-slate-500 dark:text-zinc-400">
+              CT Measured
+            </div>
           </div>
-          <div className="mt-1 text-base font-bold tabular-nums text-slate-900 dark:text-zinc-50">
-            {fmtPower(data.homeLoadW)}
-          </div>
-          <div className="text-[10px] text-slate-500 dark:text-zinc-400">
-            {data.isEstimatedLoad ? "Base Appliances" : "CT Measured"}
-          </div>
-        </div>
+        )}
 
         <div className="rounded-xl liquid-subcard p-3">
           <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-zinc-400">
             <UtilityPole className="h-3.5 w-3.5 text-emerald-600" />
             <span>
               {isExporting
-                ? "Exporting KSEB"
+                ? "KSEB Grid / Export"
                 : isImporting
                 ? "Importing KSEB"
-                : "KSEB Idle"}
+                : "KSEB Grid (Idle)"}
             </span>
           </div>
           <div

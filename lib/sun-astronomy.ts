@@ -407,29 +407,48 @@ export function computeSunPathPoints(params: {
   });
 }
 
+export type RoofFacingDirection =
+  | "South"
+  | "South-East"
+  | "South-West"
+  | "East"
+  | "West"
+  | "North";
+
+export interface SolarArraySideConfig {
+  rows: number;
+  cols: number;
+  facing: RoofFacingDirection;
+  tiltDeg: number;
+}
+
 /**
  * Estimates daylight simulated PV/AC curves cleanly when the user drags the time/date scrubber.
+ * When no external CT sensor is installed (`hasExternalCt = false`), home load is never fabricated.
  */
 export function simulateSolarPowerAtTime(params: {
   elevationDeg: number;
   capacityKw: number;
   cloudCoverPct: number;
-  baseLoadW: number;
+  hasExternalCt?: boolean;
+  baseLoadW?: number;
 }): {
   pvDcW: number;
   acOutputW: number;
-  homeLoadW: number;
+  homeLoadW: number | null;
   exportW: number;
   importW: number;
 } {
+  const hasCt = Boolean(params.hasExternalCt);
+  const measuredLoadW = hasCt ? Math.max(0, Math.round(params.baseLoadW ?? 0)) : null;
+
   if (params.elevationDeg <= 1) {
-    const loadW = Math.max(0, Math.round(params.baseLoadW));
     return {
       pvDcW: 0,
       acOutputW: 0,
-      homeLoadW: loadW,
+      homeLoadW: measuredLoadW,
       exportW: 0,
-      importW: loadW,
+      importW: measuredLoadW ?? 0,
     };
   }
 
@@ -439,13 +458,22 @@ export function simulateSolarPowerAtTime(params: {
     params.capacityKw * 1000 * 0.86 * Math.pow(airMassFactor, 1.15) * cloudFactor
   );
   const pvDcW = acOutputW > 20 ? Math.round(acOutputW / 0.968) : 0;
-  const homeLoadW = Math.max(0, Math.round(params.baseLoadW));
-  const net = acOutputW - homeLoadW;
 
+  if (!hasCt || measuredLoadW === null) {
+    return {
+      pvDcW,
+      acOutputW,
+      homeLoadW: null,
+      exportW: acOutputW,
+      importW: 0,
+    };
+  }
+
+  const net = acOutputW - measuredLoadW;
   return {
     pvDcW,
     acOutputW,
-    homeLoadW,
+    homeLoadW: measuredLoadW,
     exportW: Math.max(0, net),
     importW: Math.max(0, -net),
   };
