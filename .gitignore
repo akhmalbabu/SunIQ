@@ -21,18 +21,16 @@ node_modules/
 /build
 
 # database & runtime state
-prisma/*.db
-prisma/*.db-journal
-prisma/*.db-wal
-prisma/*.db-shm
+prisma/*.db*
+*.sqlite*
+*.log
 
 # misc
 .DS_Store
 *.pem
 
 # env files (track .env.example only)
-.env
-.env*.local
+.env*
 !.env.example
 
 # debug
