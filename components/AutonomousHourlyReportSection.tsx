@@ -24,6 +24,13 @@ interface HourlyReportsResponse {
   dateStr: string;
   todayIst: string;
   isToday: boolean;
+  activeWindow?: {
+    startHour: number;
+    endHour: number;
+    sunrise12h: string;
+    sunset12h: string;
+    label: string;
+  };
   reports: HourlyAiReportDto[];
 }
 
@@ -44,6 +51,9 @@ export function AutonomousHourlyReportSection() {
   );
   const [reports, setReports] = useState<HourlyAiReportDto[]>(
     initialCached?.reports ?? []
+  );
+  const [activeWindowLabel, setActiveWindowLabel] = useState<string>(
+    initialCached?.activeWindow?.label ?? "Active Window: Sunrise–Sunset"
   );
   const [loading, setLoading] = useState<boolean>(!initialCached);
   const [runningManual, setRunningManual] = useState<boolean>(false);
@@ -66,6 +76,11 @@ export function AutonomousHourlyReportSection() {
         if (!active) return;
         setTodayIst(data.todayIst);
         setReports(data.reports ?? []);
+        if (data.activeWindow?.sunrise12h && data.activeWindow?.sunset12h) {
+          setActiveWindowLabel(
+            `Active Window: Sunrise–Sunset (${data.activeWindow.sunrise12h} – ${data.activeWindow.sunset12h})`
+          );
+        }
       })
       .catch(() => {
         if (!active || hasCached) return;
@@ -86,11 +101,16 @@ export function AutonomousHourlyReportSection() {
       userId,
       `hourly-reports:${nextDate}`
     );
-    if (cached) {
-      setTodayIst(cached.todayIst);
-      setReports(cached.reports ?? []);
-      setLoading(false);
-    } else {
+      if (cached) {
+        setTodayIst(cached.todayIst);
+        setReports(cached.reports ?? []);
+        if (cached.activeWindow?.sunrise12h && cached.activeWindow?.sunset12h) {
+          setActiveWindowLabel(
+            `Active Window: Sunrise–Sunset (${cached.activeWindow.sunrise12h} – ${cached.activeWindow.sunset12h})`
+          );
+        }
+        setLoading(false);
+      } else {
       setLoading(true);
     }
     setStatusMessage(null);
@@ -113,6 +133,7 @@ export function AutonomousHourlyReportSection() {
         };
         dateStr?: string;
         todayIst?: string;
+        activeWindow?: HourlyReportsResponse["activeWindow"];
         reports?: HourlyAiReportDto[];
         error?: string;
       };
@@ -125,9 +146,15 @@ export function AutonomousHourlyReportSection() {
           dateStr: json.dateStr,
           todayIst: json.todayIst,
           isToday: json.dateStr === json.todayIst,
+          activeWindow: json.activeWindow,
           reports: json.reports,
         });
         setClientCache(userId, "ui:hourly-reports:date", json.dateStr);
+      }
+      if (json.activeWindow?.sunrise12h && json.activeWindow?.sunset12h) {
+        setActiveWindowLabel(
+          `Active Window: Sunrise–Sunset (${json.activeWindow.sunrise12h} – ${json.activeWindow.sunset12h})`
+        );
       }
       if (json.dateStr) setSelectedDate(json.dateStr);
       if (json.todayIst) setTodayIst(json.todayIst);
@@ -158,14 +185,18 @@ export function AutonomousHourlyReportSection() {
         <div className="flex items-center gap-2 min-w-0">
           <Sparkles className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-50 truncate">
-            Hourly AI Report (6 AM – 7 PM)
+            Hourly AI Report
           </h2>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+          <span
+            title={activeWindowLabel}
+            className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+          >
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            Auto 6–7
+            <span className="hidden sm:inline">{activeWindowLabel}</span>
+            <span className="sm:hidden">Sunrise–Sunset</span>
           </span>
 
           <button
@@ -226,7 +257,7 @@ export function AutonomousHourlyReportSection() {
         </div>
       ) : reports.length === 0 ? (
         <div className="rounded-xl liquid-subcard p-5 text-center text-xs text-slate-500 dark:text-zinc-400">
-          ഈ ദിവസത്തെ റിപ്പോർട്ടുകൾ ഇല്ല (രാവിലെ 6 AM – 7 PM വരെ സ്വയം പ്രവർത്തിക്കും).
+          ഈ ദിവസത്തെ റിപ്പോർട്ടുകൾ ഇല്ല (സൂര്യോദയം മുതൽ സൂര്യാസ്തമയം വരെ സ്വയം പ്രവർത്തിക്കും).
         </div>
       ) : (
         <div className="space-y-2.5">

@@ -14,6 +14,11 @@ import { buildCombinedIntradaySeries } from "./telemetry-merge";
 import { calculateKsebBillingAndRoi } from "./billing-service";
 import { buildSmartAdvisorCards } from "./ai-advisor";
 import {
+  calculateSolarPosition,
+  computeSunriseSunsetForDate,
+  resolvePlantCoordinates,
+} from "./sun-astronomy";
+import {
   formatIstDateFull,
   formatIstDateTime12h,
   formatIstTime12h,
@@ -23,17 +28,35 @@ import {
   shiftIstDate,
 } from "./time";
 
-function synthesizePredictedWattsForMinute(
-  dayPredictedKwh: number,
-  hour24: number,
-  minute: number
-): number {
-  const m = hour24 * 60 + minute;
-  if (m < 370 || m > 1090 || dayPredictedKwh <= 0) return 0;
-  const phase = ((m - 370) / 720) * Math.PI;
-  // Integral of sin^1.35 over 12h is ~0.52 * 12h = 6.24h
-  const peakW = (dayPredictedKwh * 1000) / 6.24;
-  return Math.round(peakW * Math.pow(Math.sin(phase), 1.35));
+function synthesizeAstronomicalWattsForMinute(params: {
+  dayPredictedKwh: number;
+  dateStr: string;
+  latitude: number;
+  longitude: number;
+  hour24: number;
+  minute: number;
+  sunriseMinute: number;
+  sunsetMinute: number;
+}): number {
+  const m = params.hour24 * 60 + params.minute;
+  if (
+    m < params.sunriseMinute ||
+    m > params.sunsetMinute ||
+    params.dayPredictedKwh <= 0
+  ) {
+    return 0;
+  }
+  const pos = calculateSolarPosition({
+    latitude: params.latitude,
+    longitude: params.longitude,
+    dateStr: params.dateStr,
+    minuteOfDay: m,
+  });
+  if (pos.elevationDeg <= 0.5) return 0;
+  const weight = Math.pow(Math.sin((pos.elevationDeg * Math.PI) / 180), 1.3);
+  const daylightHours = Math.max(4, (params.sunsetMinute - params.sunriseMinute) / 60);
+  const peakW = (params.dayPredictedKwh * 1000) / (daylightHours * 0.54);
+  return Math.round(peakW * weight);
 }
 
 const recoveredPastDates = new Set<string>();
@@ -403,7 +426,7 @@ export async function getCompleteDashboardSnapshot(options: {
     selectedDaySummary?.avgCloudCoverPct ??
     22;
   const selectedDayPeakWindow12h =
-    weatherCardForSelected?.peakWindow12h ?? "10:00 AM – 03:00 PM";
+    weatherCardForSelected?.peakWindow12h ?? weather.todayPeakWindow12h;
 
   // Production Summary for selected date's Month & Year
   const dailyMonthGen = monthSummaries.reduce((s, d) => s + d.generationKwh, 0);
@@ -494,15 +517,40 @@ export async function getCompleteDashboardSnapshot(options: {
 
   // Build Combined Main Chart series (baseline 5-min history + 1-min TelemetryLog overrides)
   const hourlyForSelected = weather.hourlyByDateMap?.[requestedDate] ?? [];
+  const coords = resolvePlantCoordinates(config.latitude, config.longitude);
+  const selectedSunBounds = weatherCardForSelected
+    ? {
+        sunriseMinute: Math.round(weatherCardForSelected.sunriseDecimalHour * 60),
+        sunsetMinute: Math.round(weatherCardForSelected.sunsetDecimalHour * 60),
+        startHour: weatherCardForSelected.startHour,
+        endHour: weatherCardForSelected.endHour,
+      }
+    : computeSunriseSunsetForDate({
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        dateStr: requestedDate,
+      });
+
   const chartSeries = buildCombinedIntradaySeries({
     readings: selectedReadings,
     logs: selectedLogs,
     hourlyForSelected,
     synthesizeFallbackW: (h, min) =>
-      synthesizePredictedWattsForMinute(selectedDayPredictedKwh, h, min),
+      synthesizeAstronomicalWattsForMinute({
+        dayPredictedKwh: selectedDayPredictedKwh,
+        dateStr: requestedDate,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        hour24: h,
+        minute: min,
+        sunriseMinute: selectedSunBounds.sunriseMinute,
+        sunsetMinute: selectedSunBounds.sunsetMinute,
+      }),
     voltageThresholdV: config.voltageThreshold,
     officialDayKwh: dayEnergyKwh > 0 ? dayEnergyKwh : undefined,
     capacityKw: config.capacityKw,
+    startHour: selectedSunBounds.startHour,
+    endHour: selectedSunBounds.endHour,
   });
 
   // KSEB 3rd-of-month billing + ROI (always current cycle & lifetime)

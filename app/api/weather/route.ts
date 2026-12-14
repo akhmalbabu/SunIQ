@@ -235,6 +235,8 @@ async function buildWeatherDateResponse(
     isFuture: view.isFuture,
     officialDayKwh: officialDayKwh > 0 ? officialDayKwh : undefined,
     capacityKw: config.capacityKw,
+    startHour: view.selectedSummary.startHour,
+    endHour: view.selectedSummary.endHour,
   });
 
   const chartSeries = mergedCurve

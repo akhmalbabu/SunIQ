@@ -1,5 +1,11 @@
 import type { PlantConfig, WeatherCache } from "@prisma/client";
 import { prisma } from "./prisma";
+import {
+  calculateSolarPosition,
+  computeSunriseSunsetForDate,
+  resolveSunWindow,
+  type SunWindowBounds,
+} from "./sun-astronomy";
 import { formatHourMinute12h, formatIstDateFull, formatIstDateShort, getIstParts, shiftIstDate } from "./time";
 
 export interface WeatherPastCompletedRow {
@@ -16,7 +22,9 @@ export interface HourlySolarWeather {
   timeLabel12h: string;
   tempC: number;
   cloudCoverPct: number;
+  precipitationMm: number;
   irradianceWm2: number;
+  directRadiationWm2: number;
   predictedPowerW: number;
   uncalibratedPowerW: number;
   weatherCode: number;
@@ -33,9 +41,18 @@ export interface DailySolarForecast {
   tempMaxC: number;
   avgCloudCoverPct: number;
   sunshineHours: number;
+  sunriseIso: string;
+  sunsetIso: string;
+  sunrise12h: string;
+  sunset12h: string;
+  sunriseDecimalHour: number;
+  sunsetDecimalHour: number;
+  startHour: number;
+  endHour: number;
   predictedKwh: number;
   uncalibratedKwh: number;
   peakPowerW: number;
+  peakTime12h: string;
   peakWindow12h: string;
 }
 
@@ -50,9 +67,11 @@ export interface WeatherForecastPayload {
   };
   efficiencyCalFactor: number;
   todayDate: string;
+  todaySunWindow: SunWindowBounds;
   todayPredictedKwh: number;
   todayAvgCloudCoverPct: number;
   todayPeakPowerW: number;
+  todayPeakTime12h: string;
   todayPeakWindow12h: string;
   todayHourly: HourlySolarWeather[];
   hourlyByDateMap: Record<string, HourlySolarWeather[]>;
@@ -73,29 +92,120 @@ export function describeWmoCode(code: number): string {
   return "Partly Cloudy";
 }
 
-function computeUncalibratedSolarPowerW(
-  irradianceWm2: number,
-  tempC: number,
-  capacityKw: number
-): number {
-  if (irradianceWm2 < 8) return 0;
-  // Realistic mono-PERC + single-phase string inverter thermal & system model
-  const cellTempC = tempC + 0.024 * irradianceWm2;
-  const tempFactor = Math.max(0.82, 1 - 0.0032 * Math.max(0, cellTempC - 25));
-  const systemPr = 0.94; // DC wiring + inverter AC conversion + low-soiling baseline
-  const watts = capacityKw * 1000 * (irradianceWm2 / 1000) * tempFactor * systemPr;
-  return Math.min(capacityKw * 1000, Math.max(0, Math.round(watts)));
+function computeWeatherSolarPowerW(params: {
+  dateStr: string;
+  hour: number;
+  sunWindow: SunWindowBounds;
+  latitude: number;
+  longitude: number;
+  shortwaveWm2: number;
+  directRadWm2: number;
+  gtiWm2: number | null | undefined;
+  cloudCoverPct: number;
+  precipitationMm: number;
+  tempC: number;
+  capacityKw: number;
+}): number {
+  const { hour, sunWindow } = params;
+  // Strictly 0 W outside [sunrise, sunset]
+  const sunlitFraction = Math.max(
+    0,
+    Math.min(hour + 1, sunWindow.sunsetDecimalHour) -
+      Math.max(hour, sunWindow.sunriseDecimalHour)
+  );
+  if (sunlitFraction <= 0.02 || hour < sunWindow.startHour || hour > sunWindow.endHour) {
+    return 0;
+  }
+
+  const measuredRad =
+    params.gtiWm2 !== null && params.gtiWm2 !== undefined && params.gtiWm2 > 0
+      ? params.gtiWm2
+      : Math.max(params.shortwaveWm2, params.directRadWm2);
+
+  let effectiveIrradiance = 0;
+  if (measuredRad >= 6) {
+    // Live weather radiation with local cloud & rain attenuation
+    const cloudFineAtten = Math.max(0.28, 1 - 0.16 * (params.cloudCoverPct / 100));
+    const rainAtten =
+      params.precipitationMm > 0
+        ? Math.max(0.28, 1 - Math.min(0.62, params.precipitationMm * 0.12))
+        : 1;
+    effectiveIrradiance = measuredRad * cloudFineAtten * rainAtten;
+  } else {
+    // Solar elevation geometry fallback during active daylight hours
+    const midMinute = Math.min(
+      sunWindow.sunsetMinute,
+      Math.max(sunWindow.sunriseMinute, hour * 60 + 30)
+    );
+    const astro = calculateSolarPosition({
+      latitude: params.latitude,
+      longitude: params.longitude,
+      dateStr: params.dateStr,
+      minuteOfDay: midMinute,
+    });
+    if (astro.elevationDeg <= 1) return 0;
+    const clearSkyIrradiance =
+      980 * Math.pow(Math.sin((astro.elevationDeg * Math.PI) / 180), 1.35);
+    const cloudAtten = 1 - 0.68 * Math.pow(params.cloudCoverPct / 100, 1.3);
+    const rainAtten =
+      params.precipitationMm > 0
+        ? Math.max(0.25, 1 - Math.min(0.65, params.precipitationMm * 0.12))
+        : 1;
+    effectiveIrradiance = clearSkyIrradiance * cloudAtten * rainAtten;
+  }
+
+  // Thermal derating: ~ -0.4% per °C above 25°C
+  const cellTempC = params.tempC + 0.022 * effectiveIrradiance;
+  const tempFactor = Math.max(0.76, 1 - 0.004 * Math.max(0, cellTempC - 25));
+  const systemPr = 0.94;
+  const watts =
+    params.capacityKw *
+    1000 *
+    (effectiveIrradiance / 1000) *
+    tempFactor *
+    systemPr *
+    Math.min(1, sunlitFraction);
+
+  return Math.min(params.capacityKw * 1000, Math.max(0, Math.round(watts)));
 }
 
-function buildPeakWindowLabel(dayHours: HourlySolarWeather[]): string {
-  const peakW = Math.max(...dayHours.map((h) => h.predictedPowerW), 0);
-  if (peakW < 600) return "Low Sun Day";
-  const threshold = Math.max(1200, peakW * 0.72);
+function buildDynamicPeakInfo(dayHours: HourlySolarWeather[]): {
+  peakTime12h: string;
+  peakWindow12h: string;
+  peakPowerW: number;
+} {
+  let peakHour: HourlySolarWeather | null = null;
+  for (const h of dayHours) {
+    if (!peakHour || h.predictedPowerW > peakHour.predictedPowerW) {
+      peakHour = h;
+    }
+  }
+  const peakPowerW = peakHour?.predictedPowerW ?? 0;
+  if (!peakHour || peakPowerW < 150) {
+    return {
+      peakTime12h: peakHour?.timeLabel12h ?? "--:--",
+      peakWindow12h: "Low Sun Day",
+      peakPowerW,
+    };
+  }
+
+  const threshold = Math.max(400, peakPowerW * 0.78);
   const peakHrs = dayHours.filter((h) => h.predictedPowerW >= threshold);
-  if (peakHrs.length === 0) return "11:00 AM – 02:00 PM";
+  if (peakHrs.length === 0) {
+    return {
+      peakTime12h: peakHour.timeLabel12h,
+      peakWindow12h: peakHour.timeLabel12h,
+      peakPowerW,
+    };
+  }
+
   const startH = peakHrs[0].hour;
-  const endH = Math.min(18, peakHrs[peakHrs.length - 1].hour + 1);
-  return `${formatHourMinute12h(startH, 0)} – ${formatHourMinute12h(endH, 0)}`;
+  const endH = Math.min(23, peakHrs[peakHrs.length - 1].hour + 1);
+  return {
+    peakTime12h: peakHour.timeLabel12h,
+    peakWindow12h: `${formatHourMinute12h(startH, 0)} – ${formatHourMinute12h(endH, 0)}`,
+    peakPowerW,
+  };
 }
 
 interface OpenMeteoRaw {
@@ -103,12 +213,16 @@ interface OpenMeteoRaw {
     time: string[];
     temperature_2m: Array<number | null>;
     cloud_cover: Array<number | null>;
+    precipitation?: Array<number | null>;
     shortwave_radiation: Array<number | null>;
+    direct_radiation?: Array<number | null>;
     global_tilted_irradiance?: Array<number | null>;
     weather_code?: Array<number | null>;
   };
   daily?: {
     time: string[];
+    sunrise?: Array<string | null>;
+    sunset?: Array<string | null>;
     weather_code?: Array<number | null>;
     temperature_2m_max?: Array<number | null>;
     temperature_2m_min?: Array<number | null>;
@@ -119,59 +233,74 @@ interface OpenMeteoRaw {
 function buildFallbackOpenMeteo(
   todayIst: string,
   panelTilt: number,
-  panelAzimuth: number
+  panelAzimuth: number,
+  latitude = 11.0,
+  longitude = 75.9
 ): OpenMeteoRaw {
   const hourlyTime: string[] = [];
   const tempArr: number[] = [];
   const cloudArr: number[] = [];
+  const precipArr: number[] = [];
   const ghiArr: number[] = [];
+  const directArr: number[] = [];
   const gtiArr: number[] = [];
   const wmoArr: number[] = [];
 
   const dailyTime: string[] = [];
+  const dSunrise: string[] = [];
+  const dSunset: string[] = [];
   const dWmo: number[] = [];
   const dMax: number[] = [];
   const dMin: number[] = [];
   const dSun: number[] = [];
 
-  // Orientation boost: Kerala ~11N winter/mild tilt 12 deg facing South gets ~5-8% better irradiance than flat
-  const tiltFactor = 1 + Math.min(0.1, Math.max(-0.08, (panelTilt / 25) * 0.07)) - Math.abs(panelAzimuth) * 0.0005;
+  const tiltFactor =
+    1 + Math.min(0.1, Math.max(-0.08, (panelTilt / 25) * 0.07)) - Math.abs(panelAzimuth) * 0.0005;
 
   for (let dayOffset = -7; dayOffset <= 6; dayOffset++) {
     const dateStr = shiftIstDate(todayIst, dayOffset);
-    // Deterministic realistic Kerala coastal weather profile per calendar day
+    const sunWin = computeSunriseSunsetForDate({ latitude, longitude, dateStr });
     const seed = dateStr.split("").reduce((acc, ch) => acc + ch.charCodeAt(0) * 17, 0) + dayOffset;
     const dayCloudBase = [14, 22, 18, 48, 28, 12, 19, 16, 24, 56, 32, 15, 20, 14][(dayOffset + 7) % 14];
     const dayCode = dayCloudBase > 45 ? 3 : dayCloudBase > 25 ? 2 : dayCloudBase > 16 ? 1 : 0;
 
     dailyTime.push(dateStr);
+    dSunrise.push(sunWin.sunriseIso);
+    dSunset.push(sunWin.sunsetIso);
     dWmo.push(dayCode);
     dMin.push(24.2 + (seed % 3) * 0.4);
     dMax.push(32.5 + (seed % 4) * 0.5);
-    dSun.push(Math.round((10.5 - (dayCloudBase / 100) * 5.2) * 3600));
+    dSun.push(Math.round(((sunWin.sunsetMinute - sunWin.sunriseMinute) / 60) * (1 - dayCloudBase / 200) * 3600));
 
     for (let h = 0; h < 24; h++) {
       const hourStr = `${dateStr}T${String(h).padStart(2, "0")}:00`;
       hourlyTime.push(hourStr);
 
-      // Smooth diurnal temperature curve peaking at 2 PM IST
-      const temp = 24.5 + 8.5 * Math.max(0, Math.sin(((h - 6) / 14) * Math.PI));
+      const temp = 24.5 + 8.5 * Math.max(0, Math.sin(((h - sunWin.startHour) / 14) * Math.PI));
       tempArr.push(Number(temp.toFixed(1)));
 
-      // Cloud cover varies smoothly across the day
       const cloudWave = Math.sin((h / 24) * Math.PI * 2 + seed) * 8;
       const cloud = Math.min(95, Math.max(5, Math.round(dayCloudBase + cloudWave)));
       cloudArr.push(cloud);
+      precipArr.push(cloud > 78 ? Number(((cloud - 75) * 0.08).toFixed(1)) : 0);
       wmoArr.push(cloud > 65 ? 3 : cloud > 35 ? 2 : cloud > 15 ? 1 : 0);
 
-      // Solar irradiance between 06:15 and 18:00 IST peaking around 12:15 PM
-      const solarAngle = ((h - 6.2) / 11.6) * Math.PI;
-      const elevation = h >= 6 && h <= 18 ? Math.max(0, Math.sin(solarAngle)) : 0;
-      const clearGhi = Math.pow(elevation, 1.45) * 900;
-      const cloudAtten = 1 - 0.62 * Math.pow(cloud / 100, 1.35);
+      const pos = calculateSolarPosition({
+        latitude,
+        longitude,
+        dateStr,
+        minuteOfDay: h * 60 + 30,
+      });
+      const inDaylight = h >= sunWin.startHour && h <= sunWin.endHour && pos.elevationDeg > 0.5;
+      const clearGhi = inDaylight
+        ? Math.pow(Math.sin((pos.elevationDeg * Math.PI) / 180), 1.35) * 940
+        : 0;
+      const cloudAtten = 1 - 0.65 * Math.pow(cloud / 100, 1.35);
       const ghi = Math.round(clearGhi * cloudAtten);
+      const direct = Math.round(ghi * Math.max(0.2, 0.85 - cloud / 140));
       const gti = Math.round(ghi * tiltFactor);
       ghiArr.push(ghi);
+      directArr.push(direct);
       gtiArr.push(gti);
     }
   }
@@ -181,12 +310,16 @@ function buildFallbackOpenMeteo(
       time: hourlyTime,
       temperature_2m: tempArr,
       cloud_cover: cloudArr,
+      precipitation: precipArr,
       shortwave_radiation: ghiArr,
+      direct_radiation: directArr,
       global_tilted_irradiance: gtiArr,
       weather_code: wmoArr,
     },
     daily: {
       time: dailyTime,
+      sunrise: dSunrise,
+      sunset: dSunset,
       weather_code: dWmo,
       temperature_2m_max: dMax,
       temperature_2m_min: dMin,
@@ -204,7 +337,7 @@ function getDayLabel(dateStr: string, todayIst: string): string {
 }
 
 function getWeatherCacheKey(config: PlantConfig, todayIst: string): string {
-  return `${config.latitude.toFixed(4)}:${config.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:${todayIst}:v2`;
+  return `${config.latitude.toFixed(4)}:${config.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:${todayIst}:v3`;
 }
 
 function getWeatherGeoPrefix(config: PlantConfig): string {
@@ -229,8 +362,8 @@ async function fetchOpenMeteoForecastRaw(config: PlantConfig): Promise<OpenMeteo
     `https://api.open-meteo.com/v1/forecast` +
     `?latitude=${encodeURIComponent(String(config.latitude))}` +
     `&longitude=${encodeURIComponent(String(config.longitude))}` +
-    `&hourly=temperature_2m,cloud_cover,shortwave_radiation,global_tilted_irradiance,weather_code` +
-    `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration` +
+    `&hourly=temperature_2m,cloud_cover,precipitation,shortwave_radiation,direct_radiation,global_tilted_irradiance,weather_code` +
+    `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration,sunrise,sunset` +
     `&tilt=${encodeURIComponent(String(config.panelTilt))}` +
     `&azimuth=${encodeURIComponent(String(config.panelAzimuth))}` +
     `&timezone=Asia%2FKolkata&past_days=14&forecast_days=7`;
@@ -381,7 +514,13 @@ export async function getWeatherAndSolarForecast(options: {
     }
 
     if (!raw) {
-      raw = buildFallbackOpenMeteo(todayIst, config.panelTilt, config.panelAzimuth);
+      raw = buildFallbackOpenMeteo(
+        todayIst,
+        config.panelTilt,
+        config.panelAzimuth,
+        config.latitude,
+        config.longitude
+      );
       isFallback = true;
       fetchedAt = new Date().toISOString();
     }
@@ -404,6 +543,34 @@ export async function getWeatherAndSolarForecast(options: {
     );
   }
 
+  // Build sun windows per day from live Weather sunrise/sunset (astronomical fallback)
+  const sunWindowByDate = new Map<string, SunWindowBounds>();
+  const dailyList = raw.daily?.time ?? [];
+  for (let i = 0; i < dailyList.length; i++) {
+    const d = dailyList[i];
+    sunWindowByDate.set(
+      d,
+      resolveSunWindow({
+        sunriseIso: raw.daily?.sunrise?.[i],
+        sunsetIso: raw.daily?.sunset?.[i],
+        latitude: config.latitude,
+        longitude: config.longitude,
+        dateStr: d,
+      })
+    );
+  }
+  const getSunWin = (d: string) => {
+    const existing = sunWindowByDate.get(d);
+    if (existing) return existing;
+    const computed = resolveSunWindow({
+      latitude: config.latitude,
+      longitude: config.longitude,
+      dateStr: d,
+    });
+    sunWindowByDate.set(d, computed);
+    return computed;
+  };
+
   // Build hourly records (initially uncalibrated, then apply calibration)
   const times = raw.hourly.time;
   const uncalibratedByDate = new Map<string, number>();
@@ -411,11 +578,28 @@ export async function getWeatherAndSolarForecast(options: {
   for (let i = 0; i < times.length; i++) {
     const timeIso = times[i];
     const dateStr = timeIso.slice(0, 10);
+    const hour = Number(timeIso.slice(11, 13)) || 0;
+    const sunWin = getSunWin(dateStr);
     const temp = raw.hourly.temperature_2m?.[i] ?? 29;
+    const cloud = Math.round(raw.hourly.cloud_cover?.[i] ?? 20);
+    const precip = Math.max(0, Number(raw.hourly.precipitation?.[i] ?? 0));
     const gti = raw.hourly.global_tilted_irradiance?.[i];
-    const ghi = raw.hourly.shortwave_radiation?.[i] ?? 0;
-    const irradiance = Math.max(0, Number(gti ?? ghi ?? 0));
-    const uncalW = computeUncalibratedSolarPowerW(irradiance, temp, config.capacityKw);
+    const ghi = Number(raw.hourly.shortwave_radiation?.[i] ?? 0);
+    const directRad = Number(raw.hourly.direct_radiation?.[i] ?? 0);
+    const uncalW = computeWeatherSolarPowerW({
+      dateStr,
+      hour,
+      sunWindow: sunWin,
+      latitude: config.latitude,
+      longitude: config.longitude,
+      shortwaveWm2: ghi,
+      directRadWm2: directRad,
+      gtiWm2: gti,
+      cloudCoverPct: cloud,
+      precipitationMm: precip,
+      tempC: temp,
+      capacityKw: config.capacityKw,
+    });
     uncalibratedByDate.set(dateStr, (uncalibratedByDate.get(dateStr) ?? 0) + uncalW / 1000);
   }
 
@@ -455,13 +639,29 @@ export async function getWeatherAndSolarForecast(options: {
     const timeIso = times[i];
     const dateStr = timeIso.slice(0, 10);
     const hour = Number(timeIso.slice(11, 13)) || 0;
+    const sunWin = getSunWin(dateStr);
     const temp = Number((raw.hourly.temperature_2m?.[i] ?? 29).toFixed(1));
     const cloud = Math.round(raw.hourly.cloud_cover?.[i] ?? 20);
+    const precip = Number(Math.max(0, Number(raw.hourly.precipitation?.[i] ?? 0)).toFixed(2));
     const gti = raw.hourly.global_tilted_irradiance?.[i];
-    const ghi = raw.hourly.shortwave_radiation?.[i] ?? 0;
-    const irradiance = Math.round(Math.max(0, Number(gti ?? ghi ?? 0)));
+    const ghi = Math.max(0, Number(raw.hourly.shortwave_radiation?.[i] ?? 0));
+    const directRad = Math.round(Math.max(0, Number(raw.hourly.direct_radiation?.[i] ?? 0)));
+    const irradiance = Math.round(Math.max(0, Number(gti ?? ghi ?? directRad ?? 0)));
     const wmo = Number(raw.hourly.weather_code?.[i] ?? 1);
-    const uncalW = computeUncalibratedSolarPowerW(irradiance, temp, config.capacityKw);
+    const uncalW = computeWeatherSolarPowerW({
+      dateStr,
+      hour,
+      sunWindow: sunWin,
+      latitude: config.latitude,
+      longitude: config.longitude,
+      shortwaveWm2: ghi,
+      directRadWm2: directRad,
+      gtiWm2: gti,
+      cloudCoverPct: cloud,
+      precipitationMm: precip,
+      tempC: temp,
+      capacityKw: config.capacityKw,
+    });
     const predW = Math.min(config.capacityKw * 1000, Math.round(uncalW * calFactor));
 
     const entry: HourlySolarWeather = {
@@ -471,7 +671,9 @@ export async function getWeatherAndSolarForecast(options: {
       timeLabel12h: formatHourMinute12h(hour, 0),
       tempC: temp,
       cloudCoverPct: cloud,
+      precipitationMm: precip,
       irradianceWm2: irradiance,
+      directRadiationWm2: directRad,
       predictedPowerW: predW,
       uncalibratedPowerW: uncalW,
       weatherCode: wmo,
@@ -488,24 +690,32 @@ export async function getWeatherAndSolarForecast(options: {
 
   for (let i = 0; i < dailyTimes.length; i++) {
     const dateStr = dailyTimes[i];
-    const hours = hourlyByDate.get(dateStr) ?? [];
-    const daytimeHours = hours.filter((h) => h.hour >= 7 && h.hour <= 17);
+    const sunWin = getSunWin(dateStr);
+    const allHours = hourlyByDate.get(dateStr) ?? [];
+    const sunlitHours = allHours.filter(
+      (h) => h.hour >= sunWin.startHour && h.hour <= sunWin.endHour
+    );
     const avgCloud =
-      daytimeHours.length > 0
-        ? Math.round(daytimeHours.reduce((s, h) => s + h.cloudCoverPct, 0) / daytimeHours.length)
+      sunlitHours.length > 0
+        ? Math.round(sunlitHours.reduce((s, h) => s + h.cloudCoverPct, 0) / sunlitHours.length)
         : 20;
     const predictedKwh = Number(
-      hours.reduce((s, h) => s + h.predictedPowerW / 1000, 0).toFixed(2)
+      sunlitHours.reduce((s, h) => s + h.predictedPowerW / 1000, 0).toFixed(2)
     );
     const uncalibratedKwh = Number(
-      hours.reduce((s, h) => s + h.uncalibratedPowerW / 1000, 0).toFixed(2)
+      sunlitHours.reduce((s, h) => s + h.uncalibratedPowerW / 1000, 0).toFixed(2)
     );
-    const peakPowerW = Math.max(...hours.map((h) => h.predictedPowerW), 0);
-    const temps = hours.map((h) => h.tempC);
+    const peakInfo = buildDynamicPeakInfo(sunlitHours);
+    const temps = allHours.map((h) => h.tempC);
     const tempMinC = Number((raw.daily?.temperature_2m_min?.[i] ?? Math.min(...temps, 24)).toFixed(1));
     const tempMaxC = Number((raw.daily?.temperature_2m_max?.[i] ?? Math.max(...temps, 33)).toFixed(1));
-    const wmo = Number(raw.daily?.weather_code?.[i] ?? hours[12]?.weatherCode ?? 1);
-    const sunshineHours = Number((((raw.daily?.sunshine_duration?.[i] ?? 28800) as number) / 3600).toFixed(1));
+    const wmo = Number(raw.daily?.weather_code?.[i] ?? allHours[12]?.weatherCode ?? 1);
+    const sunshineHours = Number(
+      (
+        (raw.daily?.sunshine_duration?.[i] ??
+          (sunWin.sunsetMinute - sunWin.sunriseMinute) * 60) / 3600
+      ).toFixed(1)
+    );
 
     dailySummaryAll.push({
       date: dateStr,
@@ -517,17 +727,32 @@ export async function getWeatherAndSolarForecast(options: {
       tempMaxC,
       avgCloudCoverPct: avgCloud,
       sunshineHours,
+      sunriseIso: sunWin.sunriseIso,
+      sunsetIso: sunWin.sunsetIso,
+      sunrise12h: sunWin.sunrise12h,
+      sunset12h: sunWin.sunset12h,
+      sunriseDecimalHour: sunWin.sunriseDecimalHour,
+      sunsetDecimalHour: sunWin.sunsetDecimalHour,
+      startHour: sunWin.startHour,
+      endHour: sunWin.endHour,
       predictedKwh,
       uncalibratedKwh,
-      peakPowerW,
-      peakWindow12h: buildPeakWindowLabel(hours),
+      peakPowerW: peakInfo.peakPowerW,
+      peakTime12h: peakInfo.peakTime12h,
+      peakWindow12h: peakInfo.peakWindow12h,
     });
   }
 
-  const todayHourly = hourlyByDate.get(todayIst) ?? [];
+  const todaySunWindow = getSunWin(todayIst);
+  const todayHourly = (hourlyByDate.get(todayIst) ?? []).filter(
+    (h) => h.hour >= todaySunWindow.startHour && h.hour <= todaySunWindow.endHour
+  );
   const hourlyByDateMap: Record<string, HourlySolarWeather[]> = {};
   for (const [dKey, hrs] of hourlyByDate) {
-    hourlyByDateMap[dKey] = hrs;
+    const sw = getSunWin(dKey);
+    hourlyByDateMap[dKey] = hrs.filter(
+      (h) => h.hour >= sw.startHour && h.hour <= sw.endHour
+    );
   }
   const todayCard = dailySummaryAll.find((d) => d.date === todayIst);
   const pastDaysSummary = dailySummaryAll.filter((d) => d.date < todayIst);
@@ -544,10 +769,12 @@ export async function getWeatherAndSolarForecast(options: {
     },
     efficiencyCalFactor: calFactor,
     todayDate: todayIst,
-    todayPredictedKwh: todayCard?.predictedKwh ?? 21.5,
+    todaySunWindow,
+    todayPredictedKwh: todayCard?.predictedKwh ?? 0,
     todayAvgCloudCoverPct: todayCard?.avgCloudCoverPct ?? 20,
-    todayPeakPowerW: todayCard?.peakPowerW ?? 4100,
-    todayPeakWindow12h: todayCard?.peakWindow12h ?? "10:00 AM – 02:00 PM",
+    todayPeakPowerW: todayCard?.peakPowerW ?? 0,
+    todayPeakTime12h: todayCard?.peakTime12h ?? "--:--",
+    todayPeakWindow12h: todayCard?.peakWindow12h ?? "--",
     todayHourly,
     hourlyByDateMap,
     pastDaysSummary,
@@ -617,24 +844,51 @@ function buildArchiveOrSyntheticDateHours(
   calFactor: number,
   todayIst: string,
   panelTilt: number,
-  panelAzimuth: number
+  panelAzimuth: number,
+  latitude: number,
+  longitude: number
 ): { hours: HourlySolarWeather[]; summary: DailySolarForecast } {
   const safeRaw = raw?.hourly?.time?.length
     ? raw
-    : buildFallbackOpenMeteo(dateStr, panelTilt, panelAzimuth);
+    : buildFallbackOpenMeteo(dateStr, panelTilt, panelAzimuth, latitude, longitude);
+
+  const sunWin = resolveSunWindow({
+    sunriseIso: safeRaw.daily?.sunrise?.[0],
+    sunsetIso: safeRaw.daily?.sunset?.[0],
+    latitude,
+    longitude,
+    dateStr,
+  });
 
   const hours: HourlySolarWeather[] = [];
   for (let i = 0; i < safeRaw.hourly.time.length; i++) {
     const timeIso = safeRaw.hourly.time[i];
     if (!timeIso.startsWith(dateStr)) continue;
     const hour = Number(timeIso.slice(11, 13)) || 0;
+    if (hour < sunWin.startHour || hour > sunWin.endHour) continue;
+
     const temp = Number((safeRaw.hourly.temperature_2m?.[i] ?? 29).toFixed(1));
     const cloud = Math.round(safeRaw.hourly.cloud_cover?.[i] ?? 20);
+    const precip = Number(Math.max(0, Number(safeRaw.hourly.precipitation?.[i] ?? 0)).toFixed(2));
     const gti = safeRaw.hourly.global_tilted_irradiance?.[i];
-    const ghi = safeRaw.hourly.shortwave_radiation?.[i] ?? 0;
-    const irradiance = Math.round(Math.max(0, Number(gti ?? ghi ?? 0)));
+    const ghi = Math.max(0, Number(safeRaw.hourly.shortwave_radiation?.[i] ?? 0));
+    const directRad = Math.round(Math.max(0, Number(safeRaw.hourly.direct_radiation?.[i] ?? 0)));
+    const irradiance = Math.round(Math.max(0, Number(gti ?? ghi ?? directRad ?? 0)));
     const wmo = Number(safeRaw.hourly.weather_code?.[i] ?? 1);
-    const uncalW = computeUncalibratedSolarPowerW(irradiance, temp, capacityKw);
+    const uncalW = computeWeatherSolarPowerW({
+      dateStr,
+      hour,
+      sunWindow: sunWin,
+      latitude,
+      longitude,
+      shortwaveWm2: ghi,
+      directRadWm2: directRad,
+      gtiWm2: gti,
+      cloudCoverPct: cloud,
+      precipitationMm: precip,
+      tempC: temp,
+      capacityKw,
+    });
     const predW = Math.min(capacityKw * 1000, Math.round(uncalW * calFactor));
 
     hours.push({
@@ -644,7 +898,9 @@ function buildArchiveOrSyntheticDateHours(
       timeLabel12h: formatHourMinute12h(hour, 0),
       tempC: temp,
       cloudCoverPct: cloud,
+      precipitationMm: precip,
       irradianceWm2: irradiance,
+      directRadiationWm2: directRad,
       predictedPowerW: predW,
       uncalibratedPowerW: uncalW,
       weatherCode: wmo,
@@ -653,10 +909,9 @@ function buildArchiveOrSyntheticDateHours(
   }
 
   hours.sort((a, b) => a.hour - b.hour);
-  const daytime = hours.filter((h) => h.hour >= 7 && h.hour <= 17);
   const avgCloud =
-    daytime.length > 0
-      ? Math.round(daytime.reduce((s, h) => s + h.cloudCoverPct, 0) / daytime.length)
+    hours.length > 0
+      ? Math.round(hours.reduce((s, h) => s + h.cloudCoverPct, 0) / hours.length)
       : 20;
   const predictedKwh = Number(
     hours.reduce((s, h) => s + h.predictedPowerW / 1000, 0).toFixed(2)
@@ -664,7 +919,7 @@ function buildArchiveOrSyntheticDateHours(
   const uncalibratedKwh = Number(
     hours.reduce((s, h) => s + h.uncalibratedPowerW / 1000, 0).toFixed(2)
   );
-  const peakPowerW = Math.max(...hours.map((h) => h.predictedPowerW), 0);
+  const peakInfo = buildDynamicPeakInfo(hours);
   const temps = hours.map((h) => h.tempC);
   const tempMinC = Number(
     (safeRaw.daily?.temperature_2m_min?.[0] ?? Math.min(...temps, 24)).toFixed(1)
@@ -672,9 +927,16 @@ function buildArchiveOrSyntheticDateHours(
   const tempMaxC = Number(
     (safeRaw.daily?.temperature_2m_max?.[0] ?? Math.max(...temps, 33)).toFixed(1)
   );
-  const wmo = Number(safeRaw.daily?.weather_code?.[0] ?? hours[12]?.weatherCode ?? 1);
+  const wmo = Number(
+    safeRaw.daily?.weather_code?.[0] ??
+      hours[Math.floor(hours.length / 2)]?.weatherCode ??
+      1
+  );
   const sunshineHours = Number(
-    (((safeRaw.daily?.sunshine_duration?.[0] ?? 28800) as number) / 3600).toFixed(1)
+    (
+      (safeRaw.daily?.sunshine_duration?.[0] ??
+        (sunWin.sunsetMinute - sunWin.sunriseMinute) * 60) / 3600
+    ).toFixed(1)
   );
 
   return {
@@ -689,10 +951,19 @@ function buildArchiveOrSyntheticDateHours(
       tempMaxC,
       avgCloudCoverPct: avgCloud,
       sunshineHours,
+      sunriseIso: sunWin.sunriseIso,
+      sunsetIso: sunWin.sunsetIso,
+      sunrise12h: sunWin.sunrise12h,
+      sunset12h: sunWin.sunset12h,
+      sunriseDecimalHour: sunWin.sunriseDecimalHour,
+      sunsetDecimalHour: sunWin.sunsetDecimalHour,
+      startHour: sunWin.startHour,
+      endHour: sunWin.endHour,
       predictedKwh,
       uncalibratedKwh,
-      peakPowerW,
-      peakWindow12h: buildPeakWindowLabel(hours),
+      peakPowerW: peakInfo.peakPowerW,
+      peakTime12h: peakInfo.peakTime12h,
+      peakWindow12h: peakInfo.peakWindow12h,
     },
   };
 }
@@ -767,8 +1038,8 @@ export async function getHourlyWeatherForDate(
       `&longitude=${encodeURIComponent(String(config.longitude))}` +
       `&start_date=${encodeURIComponent(selectedDate)}` +
       `&end_date=${encodeURIComponent(selectedDate)}` +
-      `&hourly=temperature_2m,cloud_cover,shortwave_radiation,global_tilted_irradiance,weather_code` +
-      `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration` +
+      `&hourly=temperature_2m,cloud_cover,precipitation,shortwave_radiation,direct_radiation,global_tilted_irradiance,weather_code` +
+      `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration,sunrise,sunset` +
       `&tilt=${encodeURIComponent(String(config.panelTilt))}` +
       `&azimuth=${encodeURIComponent(String(config.panelAzimuth))}` +
       `&timezone=Asia%2FKolkata`;
@@ -793,7 +1064,9 @@ export async function getHourlyWeatherForDate(
     weather.efficiencyCalFactor,
     todayDate,
     config.panelTilt,
-    config.panelAzimuth
+    config.panelAzimuth,
+    config.latitude,
+    config.longitude
   );
 
   return {

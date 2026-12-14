@@ -71,8 +71,13 @@ interface DailyForecastItem {
   tempMinC: number;
   tempMaxC: number;
   avgCloudCoverPct: number;
+  sunrise12h?: string;
+  sunset12h?: string;
+  startHour?: number;
+  endHour?: number;
   predictedKwh: number;
   peakPowerW: number;
+  peakTime12h?: string;
   peakWindow12h: string;
 }
 
@@ -96,9 +101,16 @@ interface WeatherApiResponse {
       panelAzimuth: number;
     };
     efficiencyCalFactor: number;
+    todaySunWindow?: {
+      startHour: number;
+      endHour: number;
+      sunrise12h: string;
+      sunset12h: string;
+    };
     todayPredictedKwh: number;
     todayAvgCloudCoverPct: number;
     todayPeakPowerW: number;
+    todayPeakTime12h?: string;
     todayPeakWindow12h: string;
     todayHourly: HourlyWeatherPoint[];
     forecast7Days: DailyForecastItem[];
@@ -323,6 +335,11 @@ export default function WeatherAndAiPage() {
   const activeHourly = data.selectedHourly ?? weather.todayHourly;
   const activeSummary = data.selectedSummary;
 
+  const activeStartHour =
+    activeSummary?.startHour ?? weather.todaySunWindow?.startHour ?? 6;
+  const activeEndHour =
+    activeSummary?.endHour ?? weather.todaySunWindow?.endHour ?? 19;
+
   const baseMerged: MergedWeatherCurvePoint[] = data.mergedCurve?.length
     ? data.mergedCurve
     : (() => {
@@ -336,7 +353,7 @@ export default function WeatherAndAiPage() {
           }
         }
         return activeHourly
-          .filter((h) => h.hour >= 5 && h.hour <= 20)
+          .filter((h) => h.hour >= activeStartHour && h.hour <= activeEndHour)
           .map((h) => {
             const actualSamples = isFutureDate ? undefined : hourlyActualMap.get(h.hour);
             const actualPowerW =
@@ -364,8 +381,8 @@ export default function WeatherAndAiPage() {
       ? mergeLivePointChronological(
           baseMerged,
           liveOverlay.minuteKey,
-          300,
-          1200,
+          activeStartHour * 60,
+          Math.min(23 * 60 + 59, activeEndHour * 60),
           ({ prev, next }) => {
             const ref = prev ?? next;
             const lerp = (a: number | undefined, b: number | undefined, fb: number) =>
@@ -446,9 +463,9 @@ export default function WeatherAndAiPage() {
         />
 
         <MetricCard
-          label="Peak Sun Window"
+          label={`Peak Sun (${activeSummary?.peakTime12h ?? weather.todayPeakTime12h ?? "Peak"})`}
           value={activeSummary?.peakWindow12h ?? weather.todayPeakWindow12h}
-          statusLine={`~${(activeSummary?.peakPowerW ?? weather.todayPeakPowerW).toLocaleString("en-IN")}W · ${(activeSummary?.predictedKwh ?? weather.todayPredictedKwh).toFixed(1)} kWh`}
+          statusLine={`~${(activeSummary?.peakPowerW ?? weather.todayPeakPowerW).toLocaleString("en-IN")}W · ${(activeSummary?.predictedKwh ?? weather.todayPredictedKwh).toFixed(1)} kWh (${activeSummary?.sunrise12h ?? weather.todaySunWindow?.sunrise12h ?? ""}–${activeSummary?.sunset12h ?? weather.todaySunWindow?.sunset12h ?? ""})`}
           valueToneClass="text-emerald-600 dark:text-emerald-400"
           icon={<Sun className="h-3.5 w-3.5 text-amber-500" />}
           className="col-span-2 lg:col-span-1"

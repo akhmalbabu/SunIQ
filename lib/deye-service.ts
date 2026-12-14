@@ -364,11 +364,24 @@ function extractStationAndDevices(json: Record<string, unknown>) {
   const startDate =
     parseUnixEpochToIstDate(station.startOperatingTime ?? station.operatingTime ?? station.createTime);
 
+  const rawLat = optNum(station.locationLat ?? station.latitude ?? station.lat);
+  const rawLng = optNum(station.locationLng ?? station.longitude ?? station.lng);
+  const locationLat =
+    rawLat !== null && Math.abs(rawLat) > 0.01 && Math.abs(rawLat) <= 90
+      ? rawLat
+      : null;
+  const locationLng =
+    rawLng !== null && Math.abs(rawLng) > 0.01 && Math.abs(rawLng) <= 180
+      ? rawLng
+      : null;
+
   return {
     stationId: stationId || null,
     inverterSn,
     loggerSn,
     startDate,
+    locationLat,
+    locationLng,
     stationName: station.name ? String(station.name) : null,
     installedCapacityKw:
       station.installedCapacity !== undefined ? Number(station.installedCapacity) : null,
@@ -1047,6 +1060,12 @@ export async function loginAndSyncDeye(
       inverterSn: discovered?.inverterSn ?? existing.inverterSn,
       loggerSn: discovered?.loggerSn ?? existing.loggerSn,
       plantStartDate: discovered?.startDate ?? existing.plantStartDate,
+      ...(discovered?.locationLat !== null && discovered?.locationLat !== undefined
+        ? { latitude: discovered.locationLat }
+        : {}),
+      ...(discovered?.locationLng !== null && discovered?.locationLng !== undefined
+        ? { longitude: discovered.locationLng }
+        : {}),
       capacityKw:
         discovered?.installedCapacityKw && discovered.installedCapacityKw > 0.5
           ? discovered.installedCapacityKw
@@ -1983,8 +2002,8 @@ export async function syncDeyeData(
   const { baseUrl } = resolveDeyeCredentials(config);
 
   try {
-    // Ensure stationId & inverterSn are discovered
-    if (!config.stationId || !config.inverterSn) {
+    // Ensure stationId, inverterSn, and Deye station GPS are discovered
+    if (!config.stationId || !config.inverterSn || options?.backfill) {
       const stationResp = await postDeyeJson(
         `${baseUrl}/station/listWithDevice`,
         { page: 1, size: 20 },
@@ -1999,6 +2018,8 @@ export async function syncDeyeData(
             inverterSn: discovered.inverterSn ?? config.inverterSn,
             loggerSn: discovered.loggerSn ?? config.loggerSn,
             plantStartDate: discovered.startDate ?? config.plantStartDate,
+            ...(discovered.locationLat !== null ? { latitude: discovered.locationLat } : {}),
+            ...(discovered.locationLng !== null ? { longitude: discovered.locationLng } : {}),
           },
         });
       }
@@ -2884,6 +2905,8 @@ export async function fetchLiveDeyeTelemetry(
               inverterSn: discovered.inverterSn ?? config.inverterSn,
               loggerSn: discovered.loggerSn ?? config.loggerSn,
               plantStartDate: discovered.startDate ?? config.plantStartDate,
+              ...(discovered.locationLat !== null ? { latitude: discovered.locationLat } : {}),
+              ...(discovered.locationLng !== null ? { longitude: discovered.locationLng } : {}),
             },
           });
         }

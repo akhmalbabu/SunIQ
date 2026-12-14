@@ -12,6 +12,8 @@ export interface Solar3DSceneProps {
   latitude: number;
   longitude: number;
   dateStr: string;
+  sunriseMinute?: number;
+  sunsetMinute?: number;
   elevationDeg: number;
   azimuthDeg: number;
   isDaylight: boolean;
@@ -185,7 +187,13 @@ export function Solar3DScene(props: Solar3DSceneProps) {
   });
 
   const dynamicHandlersRef = useRef<{
-    rebuildSunPath?: (lat: number, lng: number, dateStr: string) => void;
+    rebuildSunPath?: (
+      lat: number,
+      lng: number,
+      dateStr: string,
+      sunriseMinute?: number,
+      sunsetMinute?: number
+    ) => void;
     rebuildPanels?: (primaryCount: number, secondaryCount: number) => void;
   }>({});
 
@@ -697,7 +705,13 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     let sunArcMesh: THREE.Mesh | null = null;
     let sunArcGeo: THREE.BufferGeometry | null = null;
 
-    const rebuildSunPath = (lat: number, lng: number, dateStr: string) => {
+    const rebuildSunPath = (
+      lat: number,
+      lng: number,
+      dateStr: string,
+      sunriseMinute?: number,
+      sunsetMinute?: number
+    ) => {
       if (sunArcMesh) {
         scene.remove(sunArcMesh);
         sunArcGeo?.dispose();
@@ -709,6 +723,8 @@ export function Solar3DScene(props: Solar3DSceneProps) {
         latitude: lat,
         longitude: lng,
         dateStr,
+        sunriseMinute,
+        sunsetMinute,
         radius: SUN_ARC_RADIUS,
         stepMinutes: 15,
       });
@@ -725,7 +741,9 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     rebuildSunPath(
       stateRef.current.latitude,
       stateRef.current.longitude,
-      stateRef.current.dateStr
+      stateRef.current.dateStr,
+      stateRef.current.sunriseMinute,
+      stateRef.current.sunsetMinute
     );
     dynamicHandlersRef.current.rebuildSunPath = rebuildSunPath;
 
@@ -1009,14 +1027,22 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     };
   }, []);
 
-  // Dynamically update ONLY the single active Sun-Path arc when date or GPS coordinates change
+  // Dynamically update ONLY the single active Sun-Path arc when date, sunrise/sunset, or GPS changes
   useEffect(() => {
     dynamicHandlersRef.current.rebuildSunPath?.(
       props.latitude,
       props.longitude,
-      props.dateStr
+      props.dateStr,
+      props.sunriseMinute,
+      props.sunsetMinute
     );
-  }, [props.latitude, props.longitude, props.dateStr]);
+  }, [
+    props.latitude,
+    props.longitude,
+    props.dateStr,
+    props.sunriseMinute,
+    props.sunsetMinute,
+  ]);
 
   // Dynamically update 5 + 4 panel split when user customizes array layout
   useEffect(() => {

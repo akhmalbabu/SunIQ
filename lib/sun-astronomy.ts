@@ -29,6 +29,19 @@ export interface SunPathPoint3D {
   azimuthDeg: number;
 }
 
+export interface SunWindowBounds {
+  sunriseMinute: number;
+  sunsetMinute: number;
+  sunriseDecimalHour: number;
+  sunsetDecimalHour: number;
+  startHour: number;
+  endHour: number;
+  sunriseIso: string;
+  sunsetIso: string;
+  sunrise12h: string;
+  sunset12h: string;
+}
+
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 const IST_MERIDIAN_DEG = 82.5;
@@ -216,43 +229,182 @@ export function solarAnglesToWorldPoint(
 }
 
 /**
- * Generates the single active day's daylight trajectory arc (sunrise to sunset).
+ * Computes astronomical local sunrise & sunset (standard 90.833° refraction horizon)
+ * in IST for the plant's GPS coordinates and date.
+ */
+export function computeSunriseSunsetForDate(params: {
+  latitude: number;
+  longitude: number;
+  dateStr: string;
+}): SunWindowBounds {
+  const [rawY, rawM, rawD] = params.dateStr.split("-").map(Number);
+  const year = rawY || 2026;
+  const month = rawM || 12;
+  const day = rawD || 14;
+  const doy = getDayOfYear(year, month, day);
+
+  const gamma = ((2 * Math.PI) / 365) * (doy - 1);
+  const eqTime =
+    229.18 *
+    (0.000075 +
+      0.001868 * Math.cos(gamma) -
+      0.032077 * Math.sin(gamma) -
+      0.014615 * Math.cos(2 * gamma) -
+      0.040849 * Math.sin(2 * gamma));
+  const decl =
+    0.006918 -
+    0.399912 * Math.cos(gamma) +
+    0.070257 * Math.sin(gamma) -
+    0.006758 * Math.cos(2 * gamma) +
+    0.000907 * Math.sin(2 * gamma) -
+    0.002697 * Math.cos(3 * gamma) +
+    0.00148 * Math.sin(3 * gamma);
+
+  const latRad = params.latitude * DEG_TO_RAD;
+  const cosHa = Math.min(
+    0.999,
+    Math.max(
+      -0.999,
+      Math.cos(90.833 * DEG_TO_RAD) / (Math.cos(latRad) * Math.cos(decl)) -
+        Math.tan(latRad) * Math.tan(decl)
+    )
+  );
+  const haDeg = Math.acos(cosHa) * RAD_TO_DEG;
+  const solarNoonMin =
+    720 - 4 * (params.longitude - IST_MERIDIAN_DEG) - eqTime;
+
+  const sunriseMinute = Math.min(
+    720,
+    Math.max(0, Math.round(solarNoonMin - 4 * haDeg))
+  );
+  const sunsetMinute = Math.min(
+    1439,
+    Math.max(sunriseMinute + 60, Math.round(solarNoonMin + 4 * haDeg))
+  );
+
+  const srH = Math.floor(sunriseMinute / 60);
+  const srM = sunriseMinute % 60;
+  const ssH = Math.floor(sunsetMinute / 60);
+  const ssM = sunsetMinute % 60;
+  const sunriseDecimalHour = Number((sunriseMinute / 60).toFixed(3));
+  const sunsetDecimalHour = Number((sunsetMinute / 60).toFixed(3));
+
+  return {
+    sunriseMinute,
+    sunsetMinute,
+    sunriseDecimalHour,
+    sunsetDecimalHour,
+    startHour: Math.floor(sunriseDecimalHour),
+    endHour: Math.ceil(sunsetDecimalHour),
+    sunriseIso: `${params.dateStr}T${String(srH).padStart(2, "0")}:${String(srM).padStart(2, "0")}`,
+    sunsetIso: `${params.dateStr}T${String(ssH).padStart(2, "0")}:${String(ssM).padStart(2, "0")}`,
+    sunrise12h: formatHourMinute12h(srH, srM),
+    sunset12h: formatHourMinute12h(ssH, ssM),
+  };
+}
+
+function parseClockMinutesFromIso(iso?: string | null): number | null {
+  if (!iso || typeof iso !== "string") return null;
+  const match = iso.match(/T(\d{2}):(\d{2})/);
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return null;
+  }
+  return h * 60 + m;
+}
+
+/**
+ * Resolves exact local sunrise-to-sunset window preferring live Weather API timestamps,
+ * falling back cleanly to astronomical solar calculation for the plant's GPS coordinates.
+ */
+export function resolveSunWindow(params: {
+  sunriseIso?: string | null;
+  sunsetIso?: string | null;
+  latitude: number;
+  longitude: number;
+  dateStr: string;
+}): SunWindowBounds {
+  const astro = computeSunriseSunsetForDate({
+    latitude: params.latitude,
+    longitude: params.longitude,
+    dateStr: params.dateStr,
+  });
+
+  const apiSrMin = parseClockMinutesFromIso(params.sunriseIso);
+  const apiSsMin = parseClockMinutesFromIso(params.sunsetIso);
+  if (apiSrMin === null || apiSsMin === null || apiSsMin <= apiSrMin + 60) {
+    return astro;
+  }
+
+  const srH = Math.floor(apiSrMin / 60);
+  const srM = apiSrMin % 60;
+  const ssH = Math.floor(apiSsMin / 60);
+  const ssM = apiSsMin % 60;
+  const sunriseDecimalHour = Number((apiSrMin / 60).toFixed(3));
+  const sunsetDecimalHour = Number((apiSsMin / 60).toFixed(3));
+
+  return {
+    sunriseMinute: apiSrMin,
+    sunsetMinute: apiSsMin,
+    sunriseDecimalHour,
+    sunsetDecimalHour,
+    startHour: Math.floor(sunriseDecimalHour),
+    endHour: Math.ceil(sunsetDecimalHour),
+    sunriseIso: params.sunriseIso!,
+    sunsetIso: params.sunsetIso!,
+    sunrise12h: formatHourMinute12h(srH, srM),
+    sunset12h: formatHourMinute12h(ssH, ssM),
+  };
+}
+
+/**
+ * Generates the single active day's daylight trajectory arc strictly bounded
+ * between today's exact sunrise and sunset timestamps.
  */
 export function computeSunPathPoints(params: {
   latitude: number;
   longitude: number;
   dateStr: string;
+  sunriseMinute?: number;
+  sunsetMinute?: number;
   radius?: number;
   stepMinutes?: number;
 }): SunPathPoint3D[] {
   const radius = params.radius ?? 11.2;
   const step = params.stepMinutes ?? 15;
-  const pts: SunPathPoint3D[] = [];
+  const astro = computeSunriseSunsetForDate({
+    latitude: params.latitude,
+    longitude: params.longitude,
+    dateStr: params.dateStr,
+  });
+  const startMin = params.sunriseMinute ?? astro.sunriseMinute;
+  const endMin = params.sunsetMinute ?? astro.sunsetMinute;
 
-  for (let m = 300; m <= 1170; m += step) {
+  const sampleMinutes: number[] = [startMin];
+  for (let m = Math.ceil((startMin + 1) / step) * step; m < endMin; m += step) {
+    sampleMinutes.push(m);
+  }
+  sampleMinutes.push(endMin);
+
+  return sampleMinutes.map((m) => {
     const pos = calculateSolarPosition({
       latitude: params.latitude,
       longitude: params.longitude,
       dateStr: params.dateStr,
       minuteOfDay: m,
     });
-    if (pos.elevationDeg >= -1.5) {
-      const world = solarAnglesToWorldPoint(
-        Math.max(0.2, pos.elevationDeg),
-        pos.azimuthDeg,
-        radius,
-        0.18
-      );
-      pts.push({
-        ...world,
-        minuteOfDay: m,
-        elevationDeg: pos.elevationDeg,
-        azimuthDeg: pos.azimuthDeg,
-      });
-    }
-  }
-
-  return pts;
+    const clampedEl =
+      m === startMin || m === endMin ? 0.4 : Math.max(0.4, pos.elevationDeg);
+    const world = solarAnglesToWorldPoint(clampedEl, pos.azimuthDeg, radius, 0.16);
+    return {
+      ...world,
+      minuteOfDay: m,
+      elevationDeg: pos.elevationDeg,
+      azimuthDeg: pos.azimuthDeg,
+    };
+  });
 }
 
 /**

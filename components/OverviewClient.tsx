@@ -84,6 +84,17 @@ interface DashboardSnapshot {
       longitude?: number;
     };
     todayAvgCloudCoverPct?: number;
+    todaySunWindow?: {
+      sunriseIso?: string;
+      sunsetIso?: string;
+    };
+    todayHourly?: Array<{
+      hour: number;
+      cloudCoverPct: number;
+      irradianceWm2: number;
+      predictedPowerW: number;
+      tempC: number;
+    }>;
   };
   overview: {
     row1: {
@@ -426,6 +437,9 @@ export default function OverviewClient() {
         cloudCoverPct={
           data.weather?.todayAvgCloudCoverPct ?? row1.todayAvgCloudCoverPct
         }
+        sunriseIso={data.weather?.todaySunWindow?.sunriseIso}
+        sunsetIso={data.weather?.todaySunWindow?.sunsetIso}
+        hourlyWeather={data.weather?.todayHourly}
       />
 
       {/* Previous / Next Day Switcher */}

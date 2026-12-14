@@ -181,13 +181,30 @@ export function buildCombinedIntradaySeries(params: {
   voltageThresholdV: number;
   officialDayKwh?: number | null;
   capacityKw?: number | null;
+  startHour?: number;
+  endHour?: number;
 }) {
   const actualMap = calibrateIntradayActualMap(
     mergeActualMinuteMap(params.readings, params.logs),
     params.officialDayKwh,
     params.capacityKw
   );
-  const timeline = buildUnifiedTimelineMinutes(actualMap, 360, 1140, 15);
+  const minHour =
+    params.startHour ??
+    (params.hourlyForSelected.length > 0
+      ? Math.min(...params.hourlyForSelected.map((h) => h.hour))
+      : 6);
+  const maxHour =
+    params.endHour ??
+    (params.hourlyForSelected.length > 0
+      ? Math.max(...params.hourlyForSelected.map((h) => h.hour))
+      : 19);
+  const timeline = buildUnifiedTimelineMinutes(
+    actualMap,
+    minHour * 60,
+    Math.min(23 * 60 + 59, maxHour * 60),
+    15
+  );
 
   return timeline.map((m) => {
     const h = Math.floor(m / 60);
@@ -234,8 +251,22 @@ export function buildWeatherMergedCurve(params: {
   isFuture: boolean;
   officialDayKwh?: number | null;
   capacityKw?: number | null;
+  startHour?: number;
+  endHour?: number;
 }): WeatherCurvePoint[] {
-  const dayHours = params.selectedHourly.filter((h) => h.hour >= 5 && h.hour <= 20);
+  const minHour =
+    params.startHour ??
+    (params.selectedHourly.length > 0
+      ? Math.min(...params.selectedHourly.map((h) => h.hour))
+      : 5);
+  const maxHour =
+    params.endHour ??
+    (params.selectedHourly.length > 0
+      ? Math.max(...params.selectedHourly.map((h) => h.hour))
+      : 20);
+  const dayHours = params.selectedHourly.filter(
+    (h) => h.hour >= minHour && h.hour <= maxHour
+  );
 
   if (params.isFuture || (params.readings.length === 0 && params.logs.length === 0)) {
     return dayHours.map((h) => ({
@@ -255,7 +286,12 @@ export function buildWeatherMergedCurve(params: {
     params.officialDayKwh,
     params.capacityKw
   );
-  const timeline = buildUnifiedTimelineMinutes(actualMap, 300, 1200, 60);
+  const timeline = buildUnifiedTimelineMinutes(
+    actualMap,
+    minHour * 60,
+    Math.min(23 * 60 + 59, maxHour * 60),
+    60
+  );
 
   return timeline.map((m) => {
     const h = Math.floor(m / 60);

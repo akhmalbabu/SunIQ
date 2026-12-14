@@ -2,6 +2,8 @@ import { GoogleGenAI } from "@google/genai";
 import { prisma } from "./prisma";
 import { syncDeyeData } from "./deye-service";
 import { getCompleteDashboardSnapshot } from "./dashboard-service";
+import { getWeatherAndSolarForecast } from "./weather-service";
+import { computeSunriseSunsetForDate, resolvePlantCoordinates } from "./sun-astronomy";
 import {
   formatHourMinute12h,
   getIstDayBounds,
@@ -203,7 +205,11 @@ function buildRuleBasedMalayalamDiagnosis(input: {
   const isRainOrHeavyCloud = input.precipitationMm >= 0.4 || input.cloudCoverPct >= 65;
 
   let status: HourlyReportStatus = "NORMAL";
-  if (isOverVoltage || input.hasDaytimeDrop || Boolean(input.recentInverterAlertTitle)) {
+  if (
+    isOverVoltage ||
+    (input.hasDaytimeDrop && !isRainOrHeavyCloud) ||
+    Boolean(input.recentInverterAlertTitle)
+  ) {
     status = "ISSUE";
   } else if (isElevatedVoltage || isSoilingSuspected) {
     status = "WARNING";
@@ -291,12 +297,37 @@ export async function runAutonomousHourlyAnalysisForUser(
   }
 
   const runPromise = (async (): Promise<AutonomousHourlyRunResult> => {
-    // 1. Active monitoring window check: 06:00 AM - 07:00 PM IST (hour 6..19)
-    if (!forceManual && (hourSlot < 6 || hourSlot > 19)) {
+    // 1. Load user's PlantConfig & resolve dynamic sunrise-to-sunset window
+    const config = await prisma.plantConfig.upsert({
+      where: { userId },
+      update: {},
+      create: { userId },
+    });
+
+    const coords = resolvePlantCoordinates(config.latitude, config.longitude);
+    let sunWin = computeSunriseSunsetForDate({
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      dateStr: ist.dateStr,
+    });
+    try {
+      const quickWeather = await getWeatherAndSolarForecast({
+        userId,
+        configOverride: config,
+        allowStaleCache: true,
+      });
+      if (quickWeather?.todaySunWindow) {
+        sunWin = quickWeather.todaySunWindow;
+      }
+    } catch {
+      // keep astronomical sunrise-sunset fallback
+    }
+
+    if (!forceManual && (hourSlot < sunWin.startHour || hourSlot >= sunWin.endHour)) {
       return {
         executed: false,
         skipped: true,
-        reason: "Outside autonomous monitoring window (6:00 AM – 7:00 PM IST).",
+        reason: `Outside active daylight window (Sunrise ${sunWin.sunrise12h} – Sunset ${sunWin.sunset12h} IST).`,
         dateStr: ist.dateStr,
         hourSlot,
       };
@@ -325,13 +356,7 @@ export async function runAutonomousHourlyAnalysisForUser(
       }
     }
 
-    // 3. Load user's PlantConfig & pull fresh Deye + Weather data automatically
-    const config = await prisma.plantConfig.upsert({
-      where: { userId },
-      update: {},
-      create: { userId },
-    });
-
+    // 3. Pull fresh Deye + live Weather data automatically
     let deyeSyncStatus = config.deyeAccessToken ? "Synced" : "Awaiting Deye sign-in";
     if (config.deyeAccessToken || config.deyeAccount) {
       try {
@@ -346,7 +371,7 @@ export async function runAutonomousHourlyAnalysisForUser(
       }
     }
 
-    const [snapshot, precipitationMm] = await Promise.all([
+    const [snapshot, fallbackPrecipMm] = await Promise.all([
       getCompleteDashboardSnapshot({
         userId,
         forceWeatherRefresh: true,
@@ -354,6 +379,8 @@ export async function runAutonomousHourlyAnalysisForUser(
       }),
       fetchHourPrecipitationMm(config.latitude, config.longitude, ist.dateStr, hourSlot),
     ]);
+
+    const liveSunWin = snapshot.weather.todaySunWindow ?? sunWin;
 
     const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(ist.dateStr);
     const hourStartUtc = makeIstDate(ist.dateStr, hourSlot, 0, 0);
@@ -405,9 +432,15 @@ export async function runAutonomousHourlyAnalysisForUser(
 
     const weatherHour = snapshot.weather.todayHourly.find((h) => h.hour === hourSlot);
     const predictedPowerW = weatherHour?.predictedPowerW ?? 0;
+    const expectedPowerKw = Number((predictedPowerW / 1000).toFixed(2));
     const cloudCoverPct =
       weatherHour?.cloudCoverPct ?? snapshot.overview.row1.todayAvgCloudCoverPct;
     const irradianceWm2 = weatherHour?.irradianceWm2 ?? 0;
+    const directRadiationWm2 = weatherHour?.directRadiationWm2 ?? 0;
+    const precipitationMm =
+      weatherHour?.precipitationMm !== undefined && weatherHour.precipitationMm > 0
+        ? weatherHour.precipitationMm
+        : fallbackPrecipMm;
     const tempC = weatherHour?.tempC ?? 30;
 
     // Derive hour metrics accurately
@@ -423,7 +456,7 @@ export async function runAutonomousHourlyAnalysisForUser(
       const maxDayKwh = Math.max(...readingsInHour.map((r) => r.dayEnergyKwh));
       const baseDayKwh =
         prevReadingBeforeHour?.dayEnergyKwh ??
-        (hourSlot <= 6 ? 0 : readingsInHour[0].dayEnergyKwh);
+        (hourSlot <= liveSunWin.startHour ? 0 : readingsInHour[0].dayEnergyKwh);
       hourEnergyKwh = Math.max(0, maxDayKwh - baseDayKwh);
       if (hourEnergyKwh === 0 && actualPowerW > 0) {
         const elapsedFraction = Math.min(1, Math.max(0.1, (ist.minute + 1) / 60));
@@ -443,8 +476,8 @@ export async function runAutonomousHourlyAnalysisForUser(
       (ev) => ev.peakVoltageV >= config.voltageThreshold || ev.isDaytimeTrip
     );
     const hasDaytimeDrop =
-      hourSlot >= 9 &&
-      hourSlot <= 16 &&
+      hourSlot >= liveSunWin.startHour + 1 &&
+      hourSlot < liveSunWin.endHour - 1 &&
       predictedPowerW >= 1200 &&
       actualPowerW < Math.max(180, predictedPowerW * 0.25);
 
@@ -459,7 +492,7 @@ export async function runAutonomousHourlyAnalysisForUser(
     }
 
     const timeLabel =
-      hourSlot >= 6 && hourSlot <= 19
+      hourSlot >= liveSunWin.startHour && hourSlot < liveSunWin.endHour
         ? formatHourMinute12h(hourSlot, 0)
         : formatHourMinute12h(hourSlot, ist.minute);
 
@@ -474,6 +507,7 @@ export async function runAutonomousHourlyAnalysisForUser(
         warningVoltageV: config.voltageWarning,
         tripVoltageV: config.voltageThreshold,
         syncStatus: deyeSyncStatus,
+        activeDaylightWindow: `${liveSunWin.sunrise12h} – ${liveSunWin.sunset12h}`,
       },
       currentHourIst: {
         date: ist.dateStr,
@@ -481,14 +515,17 @@ export async function runAutonomousHourlyAnalysisForUser(
         timeLabel12h: timeLabel,
         actualPowerW,
         predictedPowerW,
+        expectedPowerKw,
         hourEnergyKwh: Number(hourEnergyKwh.toFixed(2)),
         dayEnergySoFarKwh: snapshot.overview.row1.dayEnergyKwh,
         peakGridVoltageV: Number(peakGridVoltage.toFixed(1)),
         liveGridCurrentA: snapshot.overview.row2.gridCurrentA,
         cloudCoverPct,
         irradianceWm2,
+        directRadiationWm2,
         ambientTempC: tempC,
         precipitationMm,
+        weatherSummaryLabel: weatherHour?.weatherLabel ?? "Clear/Partly Cloudy",
         hasDaytimeProductionDrop: hasDaytimeDrop,
       },
       voltageDiagnostics264V: {
@@ -559,9 +596,9 @@ STRICT RULES:
 1. This is strictly a Single-Phase On-Grid system (NO batteries, NO SoC, NO Telegram). Never mention batteries or Telegram.
 2. Output MUST be valid JSON with exact keys: "status", "whatHappenedMl", "problemsDetectedMl", "solutionMl".
 3. "status" MUST be one of: "NORMAL", "WARNING", or "ISSUE".
-   - Use "ISSUE" if grid voltage >= ${config.voltageThreshold}V, daytime trip/sharp production drop occurred without heavy clouds, or an active inverter fault exists.
-   - Use "WARNING" if voltage is ${config.voltageWarning}V–${(config.voltageThreshold - 0.1).toFixed(1)}V, heavy drop occurs, or 14-day clear-sky efficiency < 88% (dust buildup).
-   - Use "NORMAL" otherwise.
+   - Use "ISSUE" if grid voltage >= ${config.voltageThreshold}V, active inverter fault exists, OR sharp daytime drop occurred under clear skies (low cloud cover, zero rain). Do NOT flag rain/heavy overcast weather drops as hardware faults.
+   - Use "WARNING" if voltage is ${config.voltageWarning}V–${(config.voltageThreshold - 0.1).toFixed(1)}V or 14-day clear-sky efficiency < 88% (dust buildup).
+   - Use "NORMAL" when performing normally or matching weather-adjusted expectedPowerKw (${expectedPowerKw} kW) under clouds (${cloudCoverPct}%) / rain (${precipitationMm} mm).
 4. ALL descriptive text ("whatHappenedMl", "problemsDetectedMl", "solutionMl") MUST be written in clear, natural Malayalam using 12-hour IST times (hh:mm AM/PM) and INR (₹).
 5. NEVER include raw inverter error codes (like F18, F33, F35, 2101021). Explain causes in everyday Malayalam.
 6. If status is "NORMAL" and no issues were found, set "problemsDetectedMl" to "${HEALTHY_PROBLEMS_ML}".
@@ -737,20 +774,6 @@ export async function runAutonomousHourlyAnalysisAllUsers(options?: {
   const ist = getIstParts();
   const forceManual = Boolean(options?.forceManual);
 
-  if (!forceManual && (ist.hour < 6 || ist.hour > 19)) {
-    return {
-      executed: false,
-      skipped: true,
-      reason: "Outside autonomous monitoring window (6:00 AM – 7:00 PM IST).",
-      dateStr: ist.dateStr,
-      hourSlot: ist.hour,
-      totalUsers: 0,
-      executedCount: 0,
-      skippedCount: 0,
-      results: [] as Array<{ userId: string; executed: boolean; skipped: boolean; reason: string }>,
-    };
-  }
-
   const configuredPlants = await prisma.plantConfig.findMany({
     where: {
       AND: [
@@ -809,6 +832,13 @@ export async function getHourlyAiReportsForDate(
   dateStr: string;
   todayIst: string;
   isToday: boolean;
+  activeWindow: {
+    startHour: number;
+    endHour: number;
+    sunrise12h: string;
+    sunset12h: string;
+    label: string;
+  };
   reports: HourlyAiReportDto[];
 }> {
   const todayIst = getIstParts().dateStr;
@@ -819,15 +849,46 @@ export async function getHourlyAiReportsForDate(
       ? requestedDate
       : todayIst;
 
-  const rows = await prisma.hourlyAiReport.findMany({
-    where: { userId, dateStr },
-    orderBy: { hourSlot: "desc" },
+  const [rows, config] = await Promise.all([
+    prisma.hourlyAiReport.findMany({
+      where: { userId, dateStr },
+      orderBy: { hourSlot: "desc" },
+    }),
+    prisma.plantConfig.findUnique({ where: { userId } }),
+  ]);
+
+  const coords = resolvePlantCoordinates(config?.latitude, config?.longitude);
+  let sunWin = computeSunriseSunsetForDate({
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+    dateStr,
   });
+  if (config) {
+    try {
+      const w = await getWeatherAndSolarForecast({
+        userId,
+        configOverride: config,
+        allowStaleCache: true,
+      });
+      if (w?.todaySunWindow && dateStr === w.todayDate) {
+        sunWin = w.todaySunWindow;
+      }
+    } catch {
+      // keep astronomical sunrise-sunset fallback
+    }
+  }
 
   return {
     dateStr,
     todayIst,
     isToday: dateStr === todayIst,
+    activeWindow: {
+      startHour: sunWin.startHour,
+      endHour: sunWin.endHour,
+      sunrise12h: sunWin.sunrise12h,
+      sunset12h: sunWin.sunset12h,
+      label: `Sunrise–Sunset (${sunWin.sunrise12h} – ${sunWin.sunset12h})`,
+    },
     reports: rows.map(mapHourlyReport),
   };
 }

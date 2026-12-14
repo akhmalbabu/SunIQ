@@ -27,6 +27,7 @@ import {
   dateStrToDayOfYear,
   dayOfYearToDateStr,
   resolvePlantCoordinates,
+  resolveSunWindow,
   simulateSolarPowerAtTime,
 } from "@/lib/sun-astronomy";
 import { getIstParts } from "@/lib/time";
@@ -51,6 +52,15 @@ export interface PowerFlowCardProps {
   inverterTempC?: number;
   gridFrequencyHz?: number;
   cloudCoverPct?: number;
+  sunriseIso?: string | null;
+  sunsetIso?: string | null;
+  hourlyWeather?: Array<{
+    hour: number;
+    cloudCoverPct: number;
+    irradianceWm2: number;
+    predictedPowerW: number;
+    tempC: number;
+  }>;
 }
 
 interface ArrayPreferences {
@@ -122,13 +132,16 @@ export function PowerFlowCard({
   inverterTempC = 32,
   gridFrequencyHz = 50.0,
   cloudCoverPct = 20,
+  sunriseIso,
+  sunsetIso,
+  hourlyWeather,
 }: PowerFlowCardProps) {
   const { justUpdated } = useLiveTelemetry();
   const [liveIst, setLiveIst] = useState(() => getIstParts());
   const [simMode, setSimMode] = useState(false);
   const [simMinute, setSimMinute] = useState(() => {
     const p = getIstParts();
-    return Math.min(1110, Math.max(360, p.hour * 60 + p.minute));
+    return p.hour * 60 + p.minute;
   });
   const [simDoy, setSimDoy] = useState(() =>
     dateStrToDayOfYear(getIstParts().dateStr)
@@ -166,7 +179,26 @@ export function PowerFlowCard({
   const activeDateStr = simMode
     ? dayOfYearToDateStr(liveIst.year, simDoy)
     : liveIst.dateStr;
-  const activeMinute = simMode ? simMinute : liveMinuteOfDay;
+
+  const activeSunWindow = useMemo(
+    () =>
+      resolveSunWindow({
+        sunriseIso: simMode ? null : sunriseIso,
+        sunsetIso: simMode ? null : sunsetIso,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        dateStr: activeDateStr,
+      }),
+    [simMode, sunriseIso, sunsetIso, coords.latitude, coords.longitude, activeDateStr]
+  );
+
+  const minScrubMin = activeSunWindow.startHour * 60;
+  const maxScrubMin = Math.min(1435, activeSunWindow.endHour * 60);
+  const clampedSimMinute = Math.min(maxScrubMin, Math.max(minScrubMin, simMinute));
+  const activeMinute = simMode ? clampedSimMinute : liveMinuteOfDay;
+  const activeHour = Math.floor(activeMinute / 60);
+  const activeWeatherHour = hourlyWeather?.find((h) => h.hour === activeHour);
+  const effectiveCloudCoverPct = activeWeatherHour?.cloudCoverPct ?? cloudCoverPct;
 
   const solarPos = useMemo(
     () =>
@@ -202,10 +234,10 @@ export function PowerFlowCard({
       simulateSolarPowerAtTime({
         elevationDeg: solarPos.elevationDeg,
         capacityKw,
-        cloudCoverPct,
+        cloudCoverPct: effectiveCloudCoverPct,
         baseLoadW: prefs.estBaseLoadW,
       }),
-    [solarPos.elevationDeg, capacityKw, cloudCoverPct, prefs.estBaseLoadW]
+    [solarPos.elevationDeg, capacityKw, effectiveCloudCoverPct, prefs.estBaseLoadW]
   );
 
   const displayPvDcW = simMode ? simPowers.pvDcW : livePvDcW;
@@ -239,7 +271,7 @@ export function PowerFlowCard({
 
   const skyBackgroundClass = !solarPos.isDaylight
     ? "from-[#070d1c] via-[#0c1830] to-[#081020]"
-    : cloudCoverPct >= 65
+    : effectiveCloudCoverPct >= 65
     ? "from-slate-300/80 via-slate-200/70 to-slate-300/60 dark:from-[#162235] dark:via-[#1c2c42] dark:to-[#111b2c]"
     : "from-sky-200/80 via-sky-100/55 to-emerald-50/40 dark:from-[#0b1f3a] dark:via-[#122e52] dark:to-[#0a182d]";
 
@@ -269,7 +301,7 @@ export function PowerFlowCard({
   const handleResetLive = () => {
     const now = getIstParts();
     setLiveIst(now);
-    setSimMinute(Math.min(1110, Math.max(360, now.hour * 60 + now.minute)));
+    setSimMinute(now.hour * 60 + now.minute);
     setSimDoy(dateStrToDayOfYear(now.dateStr));
     setSimMode(false);
   };
@@ -399,10 +431,12 @@ export function PowerFlowCard({
             latitude={coords.latitude}
             longitude={coords.longitude}
             dateStr={activeDateStr}
+            sunriseMinute={activeSunWindow.sunriseMinute}
+            sunsetMinute={activeSunWindow.sunsetMinute}
             elevationDeg={solarPos.elevationDeg}
             azimuthDeg={solarPos.azimuthDeg}
             isDaylight={solarPos.isDaylight}
-            cloudCoverPct={cloudCoverPct}
+            cloudCoverPct={effectiveCloudCoverPct}
             pvDcW={displayPvDcW}
             inverterAcW={displayAcOutW}
             homeLoadW={displayHomeLoadW}
@@ -608,10 +642,10 @@ export function PowerFlowCard({
               </span>
               <input
                 type="range"
-                min={360}
-                max={1110}
+                min={minScrubMin}
+                max={maxScrubMin}
                 step={5}
-                value={Math.min(1110, Math.max(360, activeMinute))}
+                value={Math.min(maxScrubMin, Math.max(minScrubMin, activeMinute))}
                 onChange={(e) => {
                   setSimMode(true);
                   setSimMinute(Number(e.target.value));
