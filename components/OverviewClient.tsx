@@ -20,6 +20,7 @@ import {
 import { MetricCard } from "@/components/MetricCard";
 import { PageLoader } from "@/components/PageLoader";
 import { PowerFlowCard } from "@/components/PowerFlowCard";
+import { Solar3DSettingsSection } from "@/components/Solar3DSettingsSection";
 import { AnalysisSection } from "@/components/AnalysisSection";
 import { EnvironmentalBenefitsSection } from "@/components/EnvironmentalBenefitsSection";
 import {
@@ -34,7 +35,22 @@ import {
   setClientCache,
 } from "@/lib/client-cache";
 import { mergeLivePointChronological } from "@/lib/live-chart-merge";
-import { shiftIstDate } from "@/lib/time";
+import {
+  DEFAULT_PANEL_LAYOUT_PREFS,
+  PanelLayoutPreferences,
+  loadStoredPanelLayoutPrefs,
+  sanitizeArraySideConfig,
+  saveStoredPanelLayoutPrefs,
+} from "@/lib/solar-3d-config";
+import {
+  calculateSolarPosition,
+  dateStrToDayOfYear,
+  dayOfYearToDateStr,
+  resolvePlantCoordinates,
+  resolveSunWindow,
+  type SolarArraySideConfig,
+} from "@/lib/sun-astronomy";
+import { getIstParts, shiftIstDate } from "@/lib/time";
 
 interface DashboardSnapshot {
   powerFlow: {
@@ -194,6 +210,54 @@ export default function OverviewClient() {
   const [refreshing, setRefreshing] = useState(false);
   const [techOpen, setTechOpen] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);
+
+  // Shared state synchronizing top seamless 3D hero with bottom collapsible 3D Settings card
+  const [liveIst, setLiveIst] = useState(() => getIstParts());
+  const [simMode, setSimMode] = useState(false);
+  const [simMinute, setSimMinute] = useState(() => {
+    const p = getIstParts();
+    return p.hour * 60 + p.minute;
+  });
+  const [simDoy, setSimDoy] = useState(() =>
+    dateStrToDayOfYear(getIstParts().dateStr)
+  );
+  const [panelPrefs, setPanelPrefs] = useState<PanelLayoutPreferences>(
+    loadStoredPanelLayoutPrefs
+  );
+
+  useEffect(() => {
+    if (simMode) return;
+    const tick = () => setLiveIst(getIstParts());
+    tick();
+    const timer = window.setInterval(tick, 30_000);
+    return () => window.clearInterval(timer);
+  }, [simMode]);
+
+  const handleUpdateArraySide = useCallback(
+    (side: "array1" | "array2", patch: Partial<SolarArraySideConfig>) => {
+      setPanelPrefs((prev) => {
+        const next: PanelLayoutPreferences = {
+          ...prev,
+          [side]: sanitizeArraySideConfig(
+            { ...prev[side], ...patch },
+            DEFAULT_PANEL_LAYOUT_PREFS[side],
+            side === "array1" ? 1 : 0
+          ),
+        };
+        saveStoredPanelLayoutPrefs(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleReset3DLive = useCallback(() => {
+    const now = getIstParts();
+    setLiveIst(now);
+    setSimMinute(now.hour * 60 + now.minute);
+    setSimDoy(dateStrToDayOfYear(now.dateStr));
+    setSimMode(false);
+  }, []);
 
   const fetchDashboard = useCallback(
     async (opts?: { targetDate?: string | null; forceRefresh?: boolean; isDateSwitch?: boolean }) => {
@@ -410,7 +474,7 @@ export default function OverviewClient() {
         </button>
       </div>
 
-      {/* 1. 3D Solar Energy Circulation & Dynamic Sun-Path Visualizer */}
+      {/* 1. Seamless 3D Solar Energy Circulation & Sun-Path Visualizer */}
       <PowerFlowCard
         externalCtInstalled={Boolean(
           effectivePowerFlow.externalCtInstalled ??
@@ -423,7 +487,6 @@ export default function OverviewClient() {
         consumptionPowerW={effectivePowerFlow.consumptionPowerW}
         exportPowerW={effectivePowerFlow.exportPowerW}
         importPowerW={effectivePowerFlow.importPowerW}
-        lastUpdated12h={effectivePowerFlow.lastUpdated12h}
         deyeConnected={config.deyeConnected}
         latitude={config.latitude ?? data.weather?.location?.latitude}
         longitude={config.longitude ?? data.weather?.location?.longitude}
@@ -433,13 +496,17 @@ export default function OverviewClient() {
         voltageWarningV={config.voltageWarning}
         voltageThresholdV={config.voltageThreshold}
         inverterTempC={technicalDetails.inverterTempC}
-        gridFrequencyHz={technicalDetails.gridFrequencyHz}
         cloudCoverPct={
           data.weather?.todayAvgCloudCoverPct ?? row1.todayAvgCloudCoverPct
         }
         sunriseIso={data.weather?.todaySunWindow?.sunriseIso}
         sunsetIso={data.weather?.todaySunWindow?.sunsetIso}
         hourlyWeather={data.weather?.todayHourly}
+        liveIst={liveIst}
+        simMode={simMode}
+        simMinute={simMinute}
+        simDoy={simDoy}
+        panelPrefs={panelPrefs}
       />
 
       {/* Previous / Next Day Switcher */}
@@ -768,6 +835,59 @@ export default function OverviewClient() {
           </div>
         )}
       </section>
+
+      {/* 6. Collapsible 3D Simulation & Panel Layout Settings */}
+      {(() => {
+        const coords = resolvePlantCoordinates(
+          config.latitude ?? data.weather?.location?.latitude,
+          config.longitude ?? data.weather?.location?.longitude
+        );
+        const activeDateStr = simMode
+          ? dayOfYearToDateStr(liveIst.year, simDoy)
+          : liveIst.dateStr;
+        const sunWin = resolveSunWindow({
+          sunriseIso: simMode ? null : data.weather?.todaySunWindow?.sunriseIso,
+          sunsetIso: simMode ? null : data.weather?.todaySunWindow?.sunsetIso,
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          dateStr: activeDateStr,
+        });
+        const minScrubMin = sunWin.startHour * 60;
+        const maxScrubMin = Math.min(1435, sunWin.endHour * 60);
+        const activeMinute = simMode
+          ? Math.min(maxScrubMin, Math.max(minScrubMin, simMinute))
+          : liveIst.hour * 60 + liveIst.minute;
+        const solarPos = calculateSolarPosition({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          dateStr: activeDateStr,
+          minuteOfDay: activeMinute,
+        });
+
+        return (
+          <Solar3DSettingsSection
+            simMode={simMode}
+            onSimModeChange={setSimMode}
+            activeMinute={activeMinute}
+            minScrubMin={minScrubMin}
+            maxScrubMin={maxScrubMin}
+            onSimMinuteChange={setSimMinute}
+            activeDoy={simMode ? simDoy : dateStrToDayOfYear(liveIst.dateStr)}
+            onSimDoyChange={setSimDoy}
+            onResetLive={handleReset3DLive}
+            time12h={solarPos.time12h}
+            shortDateLabel={solarPos.shortDateLabel}
+            seasonLabel={solarPos.season}
+            sunrise12h={sunWin.sunrise12h}
+            sunset12h={sunWin.sunset12h}
+            gridVoltageV={row2.gridVoltageV}
+            voltageWarningV={config.voltageWarning}
+            voltageThresholdV={config.voltageThreshold}
+            prefs={panelPrefs}
+            onUpdateArraySide={handleUpdateArraySide}
+          />
+        );
+      })()}
     </div>
   );
 }
