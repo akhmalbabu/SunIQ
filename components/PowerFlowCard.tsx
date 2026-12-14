@@ -1,6 +1,7 @@
 "use client";
 
 import { LiveStatusBadge, useLiveTelemetry } from "./LiveTelemetryProvider";
+import { sanitizeStoredPowerBalance } from "@/lib/power-balance";
 
 interface PowerFlowCardProps {
   generationPowerW: number;
@@ -28,10 +29,12 @@ export function PowerFlowCard({
   deyeConnected = true,
 }: PowerFlowCardProps) {
   const { justUpdated } = useLiveTelemetry();
-  const balancedConsumptionW =
-    consumptionPowerW > 0
-      ? consumptionPowerW
-      : Math.max(0, generationPowerW - exportPowerW + importPowerW);
+  const balancedConsumptionW = sanitizeStoredPowerBalance({
+    generationPowerW,
+    exportPowerW,
+    importPowerW,
+    consumptionPowerW,
+  });
 
   const isGenerating = generationPowerW > 0;
   const isExporting = exportPowerW > 0;
@@ -42,7 +45,7 @@ export function PowerFlowCard({
     ? "Exporting to KSEB"
     : isImporting
     ? "Importing from KSEB"
-    : "KSEB Grid Standby";
+    : "KSEB Grid (Idle)";
 
   const statusPill = isExporting
     ? {
@@ -60,7 +63,7 @@ export function PowerFlowCard({
         cls: "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300",
       }
     : {
-        text: "Standby (0 W)",
+        text: "Idle (0 W)",
         cls: "border-slate-200 bg-slate-100 text-slate-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300",
       };
 

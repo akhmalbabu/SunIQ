@@ -1,6 +1,7 @@
-import { NextRequest, NextResponse, connection } from "next/server";
+import { NextRequest, NextResponse, after, connection } from "next/server";
 import { isPlantConfigured, requireAuthWithConfig } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { clearLiveDeyeCache, syncDeyeData } from "@/lib/deye-service";
 import { getWeatherAndSolarForecast } from "@/lib/weather-service";
 import { formatIstDateTime12h, getBillingCycleWindow } from "@/lib/time";
 
@@ -58,6 +59,7 @@ export async function GET(request: NextRequest) {
         voltageNominal: config.voltageNominal,
         voltageWarning: config.voltageWarning,
         voltageThreshold: config.voltageThreshold,
+        invertCtDirection: Boolean(config.invertCtDirection),
         billingResetDay: config.billingResetDay,
         importTariffInr: config.importTariffInr,
         exportTariffInr: config.exportTariffInr,
@@ -168,11 +170,26 @@ async function handleSaveSettings(request: NextRequest) {
         data.deyeAppSecret = trimmedSecret;
       }
     }
+    if (typeof body.invertCtDirection === "boolean") {
+      data.invertCtDirection = body.invertCtDirection;
+    }
+
+    const ctChanged =
+      data.invertCtDirection !== undefined &&
+      data.invertCtDirection !== auth.config.invertCtDirection;
 
     const updated = await prisma.plantConfig.update({
       where: { userId: auth.user.id },
       data,
     });
+
+    if (ctChanged) {
+      clearLiveDeyeCache(auth.user.id);
+      if (updated.deyeAccessToken && updated.stationId) {
+        const uid = auth.user.id;
+        after(() => syncDeyeData(uid, { backfill: false }).catch(() => undefined));
+      }
+    }
 
     const weatherChanged =
       data.latitude !== undefined ||

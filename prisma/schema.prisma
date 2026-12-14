@@ -56,6 +56,7 @@ model PlantConfig {
   voltageNominal        Float     @default(230.0)
   voltageWarning        Float     @default(258.0)
   voltageThreshold      Float     @default(264.0)
+  invertCtDirection     Boolean   @default(false)
   billingResetDay       Int       @default(3)
   importTariffInr       Float     @default(6.5)
   exportTariffInr       Float     @default(3.2)

@@ -50,6 +50,7 @@ interface SettingsPayload {
   voltageNominal: number;
   voltageWarning: number;
   voltageThreshold: number;
+  invertCtDirection?: boolean;
   billingResetDay: number;
   importTariffInr: number;
   exportTariffInr: number;
@@ -161,6 +162,9 @@ export default function SettingsPage() {
   const [voltageThreshold, setVoltageThreshold] = useState(
     cached ? String(cached.voltageThreshold) : "264"
   );
+  const [invertCtDirection, setInvertCtDirection] = useState<boolean>(
+    Boolean(cached?.invertCtDirection)
+  );
   const [billingResetDay, setBillingResetDay] = useState(
     cached ? String(cached.billingResetDay) : "3"
   );
@@ -238,6 +242,7 @@ export default function SettingsPage() {
           setRoofPreset(detectRoofPreset(s.panelTilt, s.panelAzimuth));
           setVoltageWarning(String(s.voltageWarning));
           setVoltageThreshold(String(s.voltageThreshold));
+          setInvertCtDirection(Boolean(s.invertCtDirection));
           setBillingResetDay(String(s.billingResetDay));
           setImportTariffInr(String(s.importTariffInr));
           setExportTariffInr(String(s.exportTariffInr));
@@ -407,6 +412,7 @@ export default function SettingsPage() {
           panelAzimuth: Number(panelAzimuth),
           voltageWarning: Number(voltageWarning),
           voltageThreshold: Number(voltageThreshold),
+          invertCtDirection,
           billingResetDay: Number(billingResetDay),
           importTariffInr: Number(importTariffInr),
           exportTariffInr: Number(exportTariffInr),
@@ -780,6 +786,18 @@ export default function SettingsPage() {
               />
             </div>
           </div>
+
+          <label className="flex items-center justify-between gap-3 rounded-xl liquid-subcard px-3 py-2.5 cursor-pointer select-none">
+            <span className="text-xs font-medium text-slate-700 dark:text-zinc-200">
+              Invert CT / Grid Direction
+            </span>
+            <input
+              type="checkbox"
+              checked={invertCtDirection}
+              onChange={(e) => setInvertCtDirection(e.target.checked)}
+              className="h-4 w-4 rounded accent-emerald-600 cursor-pointer shrink-0"
+            />
+          </label>
         </section>
 
         <section className="rounded-2xl liquid-card p-3.5 sm:p-5 space-y-3.5">

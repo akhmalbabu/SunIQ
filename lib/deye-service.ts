@@ -2,6 +2,11 @@ import crypto from "crypto";
 import type { PlantConfig } from "@prisma/client";
 import { prisma } from "./prisma";
 import {
+  resolveGridAndLoadBalance,
+  resolveHistoryEnergySummary,
+  sanitizeStoredPowerBalance,
+} from "./power-balance";
+import {
   classifyVoltage,
   translateDeyeError,
   translateVoltageSpike,
@@ -402,9 +407,144 @@ function pickMetric(
   return null;
 }
 
+function optNum(val: unknown): number | null {
+  if (val === undefined || val === null || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function extractDailyEnergyCounters(params: {
+  devDataArr: Array<Record<string, unknown>>;
+  stData: Record<string, unknown>;
+  dayEnergyKwh: number;
+  liveExportPowerW: number;
+  liveImportPowerW: number;
+  invertCtDirection: boolean;
+  existingDay?: {
+    exportKwh: number;
+    importKwh: number;
+    consumptionKwh: number;
+  } | null;
+}): {
+  exportKwh: number;
+  importKwh: number;
+  consumptionKwh: number;
+  hasRealCounters: boolean;
+} {
+  const devMap = buildKeyLookup(params.devDataArr);
+  const rawGridFeedIn =
+    pickMetric(devMap, [
+      "DailyGridFeedIn",
+      "DailyGridExport",
+      "DayGridFeedIn",
+      "DailyEnergySold",
+      "DailyFeedInEnergy",
+      "DayExportEnergy",
+      "DailySellEnergy",
+      "GridFeedIn",
+    ]) ??
+    optNum(
+      params.stData.dayGridEnergy ??
+        params.stData.dailyGridEnergy ??
+        params.stData.exportEnergy
+    );
+
+  const rawPurchased =
+    pickMetric(devMap, [
+      "DailyEnergyPurchased",
+      "DailyEnergyBought",
+      "DayEnergyPurchased",
+      "DailyGridImport",
+      "DailyBuyEnergy",
+      "DailyImportEnergy",
+    ]) ??
+    optNum(
+      params.stData.dayPurchaseEnergy ??
+        params.stData.dailyPurchaseEnergy ??
+        params.stData.buyEnergy
+    );
+
+  const rawDailyCons =
+    pickMetric(devMap, [
+      "DailyConsumption",
+      "DayConsumption",
+      "DailyUseEnergy",
+      "DailyLoadEnergy",
+    ]) ??
+    optNum(
+      params.stData.dayConsumption ??
+        params.stData.dailyConsumption ??
+        params.stData.useEnergy
+    );
+
+  const validExp =
+    rawGridFeedIn !== null &&
+    rawGridFeedIn >= 0 &&
+    rawGridFeedIn <= Math.max(params.dayEnergyKwh * 1.25, 1.0)
+      ? rawGridFeedIn
+      : null;
+  const validImp =
+    rawPurchased !== null && rawPurchased >= 0 && rawPurchased <= 250
+      ? rawPurchased
+      : null;
+
+  if (validExp !== null || validImp !== null) {
+    let exp = validExp ?? 0;
+    let imp = validImp ?? 0;
+    if (params.invertCtDirection) {
+      const tmp = exp;
+      exp = imp;
+      imp = tmp;
+    }
+    const validCons =
+      rawDailyCons !== null && rawDailyCons >= 0 && rawDailyCons <= 300
+        ? rawDailyCons
+        : null;
+    const isBogusCons =
+      validCons !== null &&
+      exp > 0.1 &&
+      imp === 0 &&
+      Math.abs(validCons - (params.dayEnergyKwh + exp)) <= 0.25;
+    const cons =
+      !params.invertCtDirection && validCons !== null && !isBogusCons
+        ? validCons
+        : Math.max(0, params.dayEnergyKwh - exp + imp);
+    return {
+      exportKwh: Number(exp.toFixed(2)),
+      importKwh: Number(imp.toFixed(2)),
+      consumptionKwh: Number(cons.toFixed(2)),
+      hasRealCounters: true,
+    };
+  }
+
+  // Fallback when inverter has no daily export/import counter registers
+  const prevWasReversed =
+    Boolean(params.existingDay) &&
+    params.existingDay!.exportKwh === 0 &&
+    params.existingDay!.importKwh > 0 &&
+    params.liveExportPowerW > 0 &&
+    params.liveImportPowerW === 0;
+
+  const fallbackExp =
+    params.existingDay && !prevWasReversed && params.existingDay.exportKwh > 0
+      ? Math.min(params.dayEnergyKwh, params.existingDay.exportKwh)
+      : Number((params.dayEnergyKwh * 0.65).toFixed(2));
+  const fallbackImp =
+    params.existingDay && !prevWasReversed ? params.existingDay.importKwh : 0;
+  const fallbackCons = Math.max(0, params.dayEnergyKwh - fallbackExp + fallbackImp);
+
+  return {
+    exportKwh: Number(fallbackExp.toFixed(2)),
+    importKwh: Number(fallbackImp.toFixed(2)),
+    consumptionKwh: Number(fallbackCons.toFixed(2)),
+    hasRealCounters: false,
+  };
+}
+
 function parseDeyeDeviceTelemetry(
   deviceJson: Record<string, unknown>,
-  stationJson: Record<string, unknown>
+  stationJson: Record<string, unknown>,
+  options?: { invertCtDirection?: boolean }
 ) {
   const deviceDataList =
     (deviceJson.deviceDataList as Array<Record<string, unknown>> | undefined) ??
@@ -633,28 +773,19 @@ function parseDeyeDeviceTelemetry(
       ? Math.min(100, Math.max(10, Math.round((rawSignal + 100) * 1.6)))
       : Math.min(100, Math.max(0, Math.round(rawSignal)));
 
-  const wirePower = Number(stData.wirePower ?? 0);
-  const rawGridPower = Number(stData.gridPower ?? stData.exportPower ?? 0);
-  const rawPurchasePower = Number(
-    stData.purchasePower ?? stData.buyPower ?? stData.importPower ?? 0
-  );
-  const exportPowerW =
-    rawGridPower > 0
-      ? Math.round(rawGridPower)
-      : wirePower < 0
-      ? Math.abs(Math.round(wirePower))
-      : 0;
-  const importPowerW =
-    rawPurchasePower > 0
-      ? Math.round(rawPurchasePower)
-      : wirePower > 0
-      ? Math.round(wirePower)
-      : 0;
-  const usePower = Number(stData.consumptionPower ?? stData.usePower ?? 0);
-  const consumptionPowerW =
-    usePower > 0
-      ? Math.round(usePower)
-      : Math.max(0, powerW - exportPowerW + importPowerW);
+  const gridLoad = resolveGridAndLoadBalance({
+    generationPowerW: powerW,
+    rawGridPower: optNum(stData.gridPower ?? stData.exportPower),
+    rawPurchasePower: optNum(
+      stData.purchasePower ?? stData.buyPower ?? stData.importPower
+    ),
+    rawWirePower: optNum(stData.wirePower),
+    rawConsumptionPower: optNum(stData.consumptionPower ?? stData.usePower),
+    invertCtDirection: options?.invertCtDirection,
+  });
+  const exportPowerW = gridLoad.exportPowerW;
+  const importPowerW = gridLoad.importPowerW;
+  const consumptionPowerW = gridLoad.consumptionPowerW;
 
   const collectionTime = Number(deviceDataList[0]?.collectionTime ?? stData.lastUpdateTime ?? 0);
   const timestamp =
@@ -1381,6 +1512,7 @@ async function ingestIntradayPointsForDate(params: {
   fallbackAcVoltageV: number;
   warningV: number;
   thresholdV: number;
+  invertCtDirection?: boolean;
 }): Promise<{ count: number; peakPowerW: number; peakVoltageV: number }> {
   const [intradayResp, devHistResp] = await Promise.all([
     postDeyeJson(
@@ -1509,24 +1641,19 @@ async function ingestIntradayPointsForDate(params: {
     const ptTs = new Date(epoch > 10_000_000_000 ? epoch : epoch * 1000);
     const bucketMs = Math.floor(ptTs.getTime() / (5 * 60_000)) * 5 * 60_000;
     const pW = Math.max(0, Math.round(Number(pt.generationPower ?? pt.power ?? 0)));
-    const wireW = Number(pt.wirePower ?? pt.gridPower ?? 0);
-    const expW =
-      wireW < 0
-        ? Math.abs(Math.round(wireW))
-        : Math.max(0, Math.round(Number(pt.exportPower ?? 0)));
-    const impW =
-      wireW > 0
-        ? Math.round(wireW)
-        : Math.max(
-            0,
-            Math.round(Number(pt.buyPower ?? pt.purchasePower ?? pt.importPower ?? 0))
-          );
-    const useW = Math.max(
-      0,
-      Math.round(
-        Number(pt.usePower ?? pt.consumptionPower ?? Math.max(0, pW - expW + impW))
-      )
-    );
+    const resolved = resolveGridAndLoadBalance({
+      generationPowerW: pW,
+      rawGridPower: optNum(pt.gridPower ?? pt.exportPower),
+      rawPurchasePower: optNum(
+        pt.buyPower ?? pt.purchasePower ?? pt.importPower
+      ),
+      rawWirePower: optNum(pt.wirePower),
+      rawConsumptionPower: optNum(pt.usePower ?? pt.consumptionPower),
+      invertCtDirection: params.invertCtDirection,
+    });
+    const expW = resolved.exportPowerW;
+    const impW = resolved.importPowerW;
+    const useW = resolved.consumptionPowerW;
 
     const existing = bucketMap.get(bucketMs);
     if (!existing) {
@@ -1666,6 +1793,7 @@ export async function fetchDeyeIntradayForDate(
     fallbackAcVoltageV: dayRow?.peakVoltageV ?? config.voltageNominal,
     warningV: config.voltageWarning,
     thresholdV: config.voltageThreshold,
+    invertCtDirection: config.invertCtDirection,
   });
 
   if (dayRow) {
@@ -1743,24 +1871,32 @@ export async function recoverPastDateTelemetryAndAlerts(
       return ds === dateStr;
     });
     if (matched) {
-      const gen = Number(matched.generationValue ?? matched.generation ?? 0);
-      const exp = Number(matched.gridValue ?? matched.exportValue ?? matched.sellValue ?? 0);
-      const imp = Number(matched.purchaseValue ?? matched.buyValue ?? matched.importValue ?? 0);
-      const use = Number(matched.consumptionValue ?? matched.useValue ?? Math.max(0, gen - exp + imp));
+      const normalized = resolveHistoryEnergySummary({
+        generationKwh: Number(matched.generationValue ?? matched.generation ?? 0),
+        rawGridKwh: optNum(
+          matched.gridValue ?? matched.exportValue ?? matched.sellValue
+        ),
+        rawPurchaseKwh: optNum(
+          matched.purchaseValue ?? matched.buyValue ?? matched.importValue
+        ),
+        rawConsumptionKwh: optNum(matched.consumptionValue ?? matched.useValue),
+        invertCtDirection: config.invertCtDirection,
+        defaultExportRatio: 0.65,
+      });
       const savings = computeEnergySavingsInr(
-        gen,
-        exp,
-        imp,
+        normalized.generationKwh,
+        normalized.exportKwh,
+        normalized.importKwh,
         config.importTariffInr,
         config.exportTariffInr
       );
       await prisma.dailySummary.upsert({
         where: { userId_date: { userId, date: dateStr } },
         update: {
-          generationKwh: Number(gen.toFixed(2)),
-          exportKwh: Number(exp.toFixed(2)),
-          importKwh: Number(imp.toFixed(2)),
-          consumptionKwh: Number(use.toFixed(2)),
+          generationKwh: normalized.generationKwh,
+          exportKwh: normalized.exportKwh,
+          importKwh: normalized.importKwh,
+          consumptionKwh: normalized.consumptionKwh,
           peakVoltageV: res.peakVoltageV,
           savingsInr: savings,
           isCompleted: dateStr < getIstParts().dateStr,
@@ -1769,10 +1905,10 @@ export async function recoverPastDateTelemetryAndAlerts(
         create: {
           userId,
           date: dateStr,
-          generationKwh: Number(gen.toFixed(2)),
-          exportKwh: Number(exp.toFixed(2)),
-          importKwh: Number(imp.toFixed(2)),
-          consumptionKwh: Number(use.toFixed(2)),
+          generationKwh: normalized.generationKwh,
+          exportKwh: normalized.exportKwh,
+          importKwh: normalized.importKwh,
+          consumptionKwh: normalized.consumptionKwh,
           peakVoltageV: res.peakVoltageV,
           savingsInr: savings,
           isCompleted: dateStr < getIstParts().dateStr,
@@ -1849,7 +1985,9 @@ export async function syncDeyeData(
         : Promise.resolve({ ok: true, status: 200, json: {} as Record<string, unknown>, rawText: "" }),
     ]);
 
-    const live = parseDeyeDeviceTelemetry(devLatestResp.json, stLatestResp.json);
+    const live = parseDeyeDeviceTelemetry(devLatestResp.json, stLatestResp.json, {
+      invertCtDirection: config.invertCtDirection,
+    });
     const roundedLiveTs = new Date(Math.floor(live.timestamp.getTime() / 60_000) * 60_000);
     const now = new Date();
     const nowIst = getIstParts(now);
@@ -1905,6 +2043,7 @@ export async function syncDeyeData(
       fallbackAcVoltageV: live.acVoltageV,
       warningV: config.voltageWarning,
       thresholdV: config.voltageThreshold,
+      invertCtDirection: config.invertCtDirection,
     });
     syncedPoints += intradayToday.count;
     const todayPeakPower = Math.max(live.powerW, intradayToday.peakPowerW);
@@ -1913,40 +2052,26 @@ export async function syncDeyeData(
       intradayToday.peakVoltageV
     );
 
-    // Derive today's Export / Import kWh accurately from device counters
+    // Derive today's Export / Import kWh accurately from daily counters & CT direction
     const devDataArr =
       ((devLatestResp.json.deviceDataList as Array<Record<string, unknown>> | undefined)?.[0]
         ?.dataList as Array<Record<string, unknown>> | undefined) ??
       (devLatestResp.json.dataList as Array<Record<string, unknown>> | undefined) ??
       [];
-    const todayDevMap = buildKeyLookup(devDataArr);
-    const rawGridFeedIn = pickMetric(todayDevMap, [
-      "TotalGridFeedIn",
-      "DailyGridFeedIn",
-      "GridFeedIn",
-    ]);
-    const rawPurchased = pickMetric(todayDevMap, [
-      "TotalEnergyPurchased",
-      "DailyEnergyPurchased",
-    ]);
-    const rawDailyCons = pickMetric(todayDevMap, [
-      "DailyConsumption",
-      "TotalConsumption",
-    ]);
-    const todayExportKwh =
-      rawGridFeedIn !== null && rawGridFeedIn <= Math.max(live.dayEnergyKwh * 1.15, 0.5)
-        ? Number(rawGridFeedIn.toFixed(2))
-        : Number((live.dayEnergyKwh * 0.65).toFixed(2));
-    const todayImportKwh =
-      rawPurchased !== null && rawPurchased <= 250
-        ? Number(rawPurchased.toFixed(2))
-        : 0;
-    const todayConsumptionKwh =
-      rawDailyCons !== null && rawDailyCons <= 300
-        ? Number(rawDailyCons.toFixed(2))
-        : Number(
-            Math.max(0, live.dayEnergyKwh - todayExportKwh + todayImportKwh).toFixed(2)
-          );
+    const stDataObj =
+      (stLatestResp.json.data as Record<string, unknown> | undefined) ??
+      stLatestResp.json;
+    const dailyCounters = extractDailyEnergyCounters({
+      devDataArr,
+      stData: stDataObj,
+      dayEnergyKwh: live.dayEnergyKwh,
+      liveExportPowerW: live.exportPowerW,
+      liveImportPowerW: live.importPowerW,
+      invertCtDirection: config.invertCtDirection,
+    });
+    const todayExportKwh = dailyCounters.exportKwh;
+    const todayImportKwh = dailyCounters.importKwh;
+    const todayConsumptionKwh = dailyCounters.consumptionKwh;
     const todaySavingsInr = computeEnergySavingsInr(
       live.dayEnergyKwh,
       todayExportKwh,
@@ -2018,19 +2143,32 @@ export async function syncDeyeData(
             (item.dateTime ? getIstParts(new Date(Number(item.dateTime) * 1000)).year : 0);
           if (!y) return null;
           const yearStr = String(y);
-          const gen = Number(item.generationValue ?? item.generation ?? 0);
-          const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
-          const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
-          const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
+          const norm = resolveHistoryEnergySummary({
+            generationKwh: Number(item.generationValue ?? item.generation ?? 0),
+            rawGridKwh: optNum(item.gridValue ?? item.exportValue ?? item.sellValue),
+            rawPurchaseKwh: optNum(
+              item.purchaseValue ?? item.buyValue ?? item.importValue
+            ),
+            rawConsumptionKwh: optNum(item.consumptionValue ?? item.useValue),
+            invertCtDirection: config.invertCtDirection,
+            defaultExportRatio: 0.6,
+          });
           const savings = computeEnergySavingsInr(
-            gen,
-            exp,
-            imp,
+            norm.generationKwh,
+            norm.exportKwh,
+            norm.importKwh,
             config.importTariffInr,
             config.exportTariffInr
           );
-          yearlyTotalSum += gen;
-          return { yearStr, gen, exp, imp, use, savings };
+          yearlyTotalSum += norm.generationKwh;
+          return {
+            yearStr,
+            gen: norm.generationKwh,
+            exp: norm.exportKwh,
+            imp: norm.importKwh,
+            use: norm.consumptionKwh,
+            savings,
+          };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
 
@@ -2089,18 +2227,31 @@ export async function syncDeyeData(
             }
             if (!ym) return null;
 
-            const gen = Number(item.generationValue ?? item.generation ?? 0);
-            const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
-            const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
-            const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
+            const norm = resolveHistoryEnergySummary({
+              generationKwh: Number(item.generationValue ?? item.generation ?? 0),
+              rawGridKwh: optNum(item.gridValue ?? item.exportValue ?? item.sellValue),
+              rawPurchaseKwh: optNum(
+                item.purchaseValue ?? item.buyValue ?? item.importValue
+              ),
+              rawConsumptionKwh: optNum(item.consumptionValue ?? item.useValue),
+              invertCtDirection: config.invertCtDirection,
+              defaultExportRatio: 0.6,
+            });
             const savings = computeEnergySavingsInr(
-              gen,
-              exp,
-              imp,
+              norm.generationKwh,
+              norm.exportKwh,
+              norm.importKwh,
               config.importTariffInr,
               config.exportTariffInr
             );
-            return { ym, gen, exp, imp, use, savings };
+            return {
+              ym,
+              gen: norm.generationKwh,
+              exp: norm.exportKwh,
+              imp: norm.importKwh,
+              use: norm.consumptionKwh,
+              savings,
+            };
           })
           .filter((x): x is NonNullable<typeof x> => x !== null);
 
@@ -2158,18 +2309,31 @@ export async function syncDeyeData(
             }
             if (!dateStr) return null;
 
-            const gen = Number(item.generationValue ?? item.generation ?? 0);
-            const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
-            const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
-            const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
+            const norm = resolveHistoryEnergySummary({
+              generationKwh: Number(item.generationValue ?? item.generation ?? 0),
+              rawGridKwh: optNum(item.gridValue ?? item.exportValue ?? item.sellValue),
+              rawPurchaseKwh: optNum(
+                item.purchaseValue ?? item.buyValue ?? item.importValue
+              ),
+              rawConsumptionKwh: optNum(item.consumptionValue ?? item.useValue),
+              invertCtDirection: config.invertCtDirection,
+              defaultExportRatio: 0.6,
+            });
             const savings = computeEnergySavingsInr(
-              gen,
-              exp,
-              imp,
+              norm.generationKwh,
+              norm.exportKwh,
+              norm.importKwh,
               config.importTariffInr,
               config.exportTariffInr
             );
-            return { dateStr, gen, exp, imp, use, savings };
+            return {
+              dateStr,
+              gen: norm.generationKwh,
+              exp: norm.exportKwh,
+              imp: norm.importKwh,
+              use: norm.consumptionKwh,
+              savings,
+            };
           })
           .filter((x): x is NonNullable<typeof x> => x !== null);
 
@@ -2325,6 +2489,10 @@ const globalForLiveCache = globalThis as unknown as {
   __sunIqLiveCacheByUser?: Map<string, LiveCacheState>;
 };
 
+export function clearLiveDeyeCache(userId: string): void {
+  globalForLiveCache.__sunIqLiveCacheByUser?.delete(userId);
+}
+
 function getLiveCacheState(userId: string): LiveCacheState {
   if (!globalForLiveCache.__sunIqLiveCacheByUser) {
     globalForLiveCache.__sunIqLiveCacheByUser = new Map();
@@ -2430,10 +2598,12 @@ function buildLivePayloadFromMetrics(params: {
       ? "Low Light"
       : "Standby"
     : "Awaiting Sync";
-  const balancedConsumptionW =
-    params.consumptionPowerW > 0
-      ? Math.round(params.consumptionPowerW)
-      : Math.max(0, Math.round(params.powerW - params.gridPowerW + params.purchasePowerW));
+  const balancedConsumptionW = sanitizeStoredPowerBalance({
+    generationPowerW: params.powerW,
+    exportPowerW: params.gridPowerW,
+    importPowerW: params.purchasePowerW,
+    consumptionPowerW: params.consumptionPowerW,
+  });
 
   return {
     ok: params.ok,
@@ -2694,15 +2864,17 @@ export async function fetchLiveDeyeTelemetry(
         return fb;
       }
 
-      const live = parseDeyeDeviceTelemetry(devLatestResp.json, stLatestResp.json);
+      const live = parseDeyeDeviceTelemetry(devLatestResp.json, stLatestResp.json, {
+        invertCtDirection: config.invertCtDirection,
+      });
       const now = new Date();
       const ist = getIstParts(now);
 
-      // Update TelemetryReading only when inverter collection minute or primary metrics change
+      // Update TelemetryReading when minute or primary metrics/grid balance change
       const roundedLiveTs = new Date(
         Math.floor(live.timestamp.getTime() / 60_000) * 60_000
       );
-      const writeKey = `${roundedLiveTs.getTime()}_${live.powerW}_${live.gridVoltageV}_${live.dayEnergyKwh}`;
+      const writeKey = `${roundedLiveTs.getTime()}_${live.powerW}_${live.gridVoltageV}_${live.dayEnergyKwh}_${live.exportPowerW}_${live.importPowerW}_${live.consumptionPowerW}`;
       const dbUpdates: Promise<unknown>[] = [
         // Record clean 1-minute bucketed snapshot keyed by IST date + HH:mm in parallel with summary updates
         recordMinuteTelemetryLog(userId, live, ist.dateStr, ist.hour, ist.minute),
@@ -2747,15 +2919,40 @@ export async function fetchLiveDeyeTelemetry(
         );
       }
 
+      const devDataArrLive =
+        ((devLatestResp.json.deviceDataList as Array<Record<string, unknown>> | undefined)?.[0]
+          ?.dataList as Array<Record<string, unknown>> | undefined) ??
+        (devLatestResp.json.dataList as Array<Record<string, unknown>> | undefined) ??
+        [];
+      const stDataLive =
+        (stLatestResp.json.data as Record<string, unknown> | undefined) ??
+        stLatestResp.json;
+      const liveCounters = extractDailyEnergyCounters({
+        devDataArr: devDataArrLive,
+        stData: stDataLive,
+        dayEnergyKwh: Math.max(live.dayEnergyKwh, existingDay?.generationKwh ?? 0),
+        liveExportPowerW: live.exportPowerW,
+        liveImportPowerW: live.importPowerW,
+        invertCtDirection: config.invertCtDirection,
+        existingDay,
+      });
+
       if (
         !existingDay ||
         live.dayEnergyKwh > existingDay.generationKwh ||
         live.powerW > existingDay.peakPowerW ||
-        live.gridVoltageV > existingDay.peakVoltageV
+        live.gridVoltageV > existingDay.peakVoltageV ||
+        (liveCounters.hasRealCounters &&
+          (Math.abs(liveCounters.exportKwh - existingDay.exportKwh) >= 0.05 ||
+            Math.abs(liveCounters.importKwh - existingDay.importKwh) >= 0.05)) ||
+        (existingDay.exportKwh === 0 &&
+          existingDay.importKwh > 0 &&
+          live.exportPowerW > 0 &&
+          live.importPowerW === 0)
       ) {
         const gen = Math.max(live.dayEnergyKwh, existingDay?.generationKwh ?? 0);
-        const exp = existingDay?.exportKwh ?? Number((gen * 0.65).toFixed(2));
-        const imp = existingDay?.importKwh ?? 0;
+        const exp = liveCounters.exportKwh;
+        const imp = liveCounters.importKwh;
         const savings = computeEnergySavingsInr(
           gen,
           exp,
@@ -2768,6 +2965,9 @@ export async function fetchLiveDeyeTelemetry(
             where: { userId_date: { userId, date: ist.dateStr } },
             update: {
               generationKwh: gen,
+              exportKwh: exp,
+              importKwh: imp,
+              consumptionKwh: liveCounters.consumptionKwh,
               peakPowerW: Math.max(live.powerW, existingDay?.peakPowerW ?? 0),
               peakVoltageV: Math.max(live.gridVoltageV, existingDay?.peakVoltageV ?? 0),
               savingsInr: Math.max(savings, existingDay?.savingsInr ?? 0),
@@ -2778,7 +2978,7 @@ export async function fetchLiveDeyeTelemetry(
               generationKwh: gen,
               exportKwh: exp,
               importKwh: imp,
-              consumptionKwh: Math.max(0, gen - exp + imp),
+              consumptionKwh: liveCounters.consumptionKwh,
               peakPowerW: live.powerW,
               peakVoltageV: live.gridVoltageV,
               savingsInr: savings,

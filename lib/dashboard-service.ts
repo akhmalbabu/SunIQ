@@ -2,6 +2,7 @@ import type { PlantConfig } from "@prisma/client";
 import { prisma } from "./prisma";
 import { recoverPastDateTelemetryAndAlerts } from "./deye-service";
 import { classifyVoltage } from "./error-translator";
+import { sanitizeStoredPowerBalance } from "./power-balance";
 import {
   getWeatherAndSolarForecast,
   isWeatherCacheStale,
@@ -606,10 +607,12 @@ export async function getCompleteDashboardSnapshot(options: {
       useFreshLog ? latestTodayLog!.consumptionPowerW : latestReading?.consumptionPowerW ?? 0
     )
   );
-  const liveConsumptionPowerW =
-    rawConsumptionW > 0
-      ? rawConsumptionW
-      : Math.max(0, Math.round(livePowerW - liveExportPowerW + liveImportPowerW));
+  const liveConsumptionPowerW = sanitizeStoredPowerBalance({
+    generationPowerW: livePowerW,
+    exportPowerW: liveExportPowerW,
+    importPowerW: liveImportPowerW,
+    consumptionPowerW: rawConsumptionW,
+  });
 
   const co2AvoidedKg = Number((lifetimeAnchorKwh * 0.82).toFixed(1));
   const treesPlanted = Math.round((lifetimeAnchorKwh * 0.82) / 21.77);
@@ -657,6 +660,7 @@ export async function getCompleteDashboardSnapshot(options: {
       voltageNominal: config.voltageNominal,
       voltageWarning: config.voltageWarning,
       voltageThreshold: config.voltageThreshold,
+      invertCtDirection: config.invertCtDirection,
       billingResetDay: config.billingResetDay,
       importTariffInr: config.importTariffInr,
       exportTariffInr: config.exportTariffInr,
