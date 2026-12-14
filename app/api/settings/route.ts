@@ -2,6 +2,10 @@ import { NextRequest, NextResponse, after, connection } from "next/server";
 import { isPlantConfigured, requireAuthWithConfig } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { clearLiveDeyeCache, syncDeyeData } from "@/lib/deye-service";
+import {
+  sanitizePanelLayoutPrefs,
+  serializePanelLayoutPrefs,
+} from "@/lib/solar-3d-config";
 import { getWeatherAndSolarForecast } from "@/lib/weather-service";
 import { formatIstDateTime12h, getBillingCycleWindow } from "@/lib/time";
 
@@ -53,6 +57,7 @@ export async function GET(request: NextRequest) {
         longitude: config.longitude,
         panelTilt: config.panelTilt,
         panelAzimuth: config.panelAzimuth,
+        panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
         efficiencyCalFactor: config.efficiencyCalFactor,
         hasGeminiKey: Boolean(effectiveKey),
         maskedGeminiKey: maskGeminiKey(effectiveKey),
@@ -177,6 +182,9 @@ async function handleSaveSettings(request: NextRequest) {
     if (typeof body.invertCtDirection === "boolean") {
       data.invertCtDirection = body.invertCtDirection;
     }
+    if (body.panelLayoutConfig !== undefined && body.panelLayoutConfig !== null) {
+      data.panelLayoutConfig = serializePanelLayoutPrefs(body.panelLayoutConfig);
+    }
 
     const ctChanged =
       (data.externalCtInstalled !== undefined &&
@@ -230,6 +238,7 @@ async function handleSaveSettings(request: NextRequest) {
         success: true,
         hasGeminiKey: Boolean(effectiveKey),
         maskedGeminiKey: maskGeminiKey(effectiveKey),
+        panelLayoutConfig: sanitizePanelLayoutPrefs(updated.panelLayoutConfig),
       },
       { headers: { "Cache-Control": "no-store" } }
     );

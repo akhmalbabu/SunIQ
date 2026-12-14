@@ -20,7 +20,10 @@ import {
 import { MetricCard } from "@/components/MetricCard";
 import { PageLoader } from "@/components/PageLoader";
 import { PowerFlowCard } from "@/components/PowerFlowCard";
-import { Solar3DSettingsSection } from "@/components/Solar3DSettingsSection";
+import {
+  Solar3DSettingsSection,
+  type PanelLayoutSyncStatus,
+} from "@/components/Solar3DSettingsSection";
 import { AnalysisSection } from "@/components/AnalysisSection";
 import { EnvironmentalBenefitsSection } from "@/components/EnvironmentalBenefitsSection";
 import {
@@ -37,10 +40,9 @@ import {
 } from "@/lib/client-cache";
 import { mergeLivePointChronological } from "@/lib/live-chart-merge";
 import {
-  DEFAULT_PANEL_LAYOUT_PREFS,
   PanelLayoutPreferences,
   loadStoredPanelLayoutPrefs,
-  sanitizeArraySideConfig,
+  sanitizePanelLayoutPrefs,
   saveStoredPanelLayoutPrefs,
 } from "@/lib/solar-3d-config";
 import {
@@ -49,7 +51,6 @@ import {
   dayOfYearToDateStr,
   resolvePlantCoordinates,
   resolveSunWindow,
-  type SolarArraySideConfig,
 } from "@/lib/sun-astronomy";
 import { getIstParts, shiftIstDate } from "@/lib/time";
 
@@ -84,6 +85,7 @@ interface DashboardSnapshot {
     deyeConnected: boolean;
     latitude?: number;
     longitude?: number;
+    panelLayoutConfig?: PanelLayoutPreferences;
     efficiencyCalFactor: number;
     voltageWarning: number;
     voltageThreshold: number;
@@ -231,9 +233,23 @@ export default function OverviewClient() {
   const [simDoy, setSimDoy] = useState(() =>
     dateStrToDayOfYear(getIstParts().dateStr)
   );
-  const [panelPrefs, setPanelPrefs] = useState<PanelLayoutPreferences>(
-    loadStoredPanelLayoutPrefs
-  );
+  const [panelPrefs, setPanelPrefs] = useState<PanelLayoutPreferences>(() => {
+    if (initialCachedSnapshot?.config?.panelLayoutConfig) {
+      return sanitizePanelLayoutPrefs(
+        initialCachedSnapshot.config.panelLayoutConfig
+      );
+    }
+    return loadStoredPanelLayoutPrefs(userId);
+  });
+  const [layoutSyncStatus, setLayoutSyncStatus] =
+    useState<PanelLayoutSyncStatus>("synced");
+  const layoutRevisionRef = useRef(0);
+  const pendingLayoutRef = useRef(false);
+  const saveLayoutTimerRef = useRef<number | null>(null);
+  const panelPrefsRef = useRef(panelPrefs);
+  useEffect(() => {
+    panelPrefsRef.current = panelPrefs;
+  }, [panelPrefs]);
 
   useEffect(() => {
     if (simMode) return;
@@ -243,23 +259,157 @@ export default function OverviewClient() {
     return () => window.clearInterval(timer);
   }, [simMode]);
 
-  const handleUpdateArraySide = useCallback(
-    (side: "array1" | "array2", patch: Partial<SolarArraySideConfig>) => {
-      setPanelPrefs((prev) => {
-        const next: PanelLayoutPreferences = {
-          ...prev,
-          [side]: sanitizeArraySideConfig(
-            { ...prev[side], ...patch },
-            DEFAULT_PANEL_LAYOUT_PREFS[side],
-            side === "array1" ? 1 : 0
-          ),
+  const persistPanelLayoutToServer = useCallback(
+    async (prefsToSave: PanelLayoutPreferences, rev: number) => {
+      if (!userId) return;
+      const sanitized = sanitizePanelLayoutPrefs(prefsToSave);
+      setLayoutSyncStatus("saving");
+      try {
+        const res = await fetch("/api/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          cache: "no-store",
+          body: JSON.stringify({ panelLayoutConfig: sanitized }),
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const json = (await res.json()) as {
+          panelLayoutConfig?: PanelLayoutPreferences;
         };
-        saveStoredPanelLayoutPrefs(next);
-        return next;
-      });
+        const confirmed = json.panelLayoutConfig
+          ? sanitizePanelLayoutPrefs(json.panelLayoutConfig)
+          : sanitized;
+
+        if (layoutRevisionRef.current === rev) {
+          pendingLayoutRef.current = false;
+          saveStoredPanelLayoutPrefs(confirmed, userId);
+          setPanelPrefs(confirmed);
+          setLayoutSyncStatus("synced");
+        }
+
+        setData((prev) => {
+          if (!prev) return prev;
+          const updated: DashboardSnapshot = {
+            ...prev,
+            config: { ...prev.config, panelLayoutConfig: confirmed },
+          };
+          setClientCache(
+            userId,
+            `dashboard:${prev.navigation.selectedDate}`,
+            updated
+          );
+          if (prev.navigation.isToday) {
+            setClientCache(userId, "dashboard:today", updated);
+          }
+          return updated;
+        });
+      } catch {
+        if (layoutRevisionRef.current === rev) {
+          setLayoutSyncStatus("error");
+        }
+      }
     },
-    []
+    [userId]
   );
+
+  const handleUpdatePanelLayout = useCallback(
+    (nextRaw: PanelLayoutPreferences) => {
+      const next = sanitizePanelLayoutPrefs(nextRaw);
+      const rev = ++layoutRevisionRef.current;
+      pendingLayoutRef.current = true;
+      setPanelPrefs(next);
+      saveStoredPanelLayoutPrefs(next, userId);
+      setLayoutSyncStatus("saving");
+
+      if (saveLayoutTimerRef.current !== null) {
+        window.clearTimeout(saveLayoutTimerRef.current);
+      }
+      saveLayoutTimerRef.current = window.setTimeout(() => {
+        saveLayoutTimerRef.current = null;
+        void persistPanelLayoutToServer(next, rev);
+      }, 280);
+    },
+    [persistPanelLayoutToServer, userId]
+  );
+
+  const handleSavePanelLayoutNow = useCallback(() => {
+    if (saveLayoutTimerRef.current !== null) {
+      window.clearTimeout(saveLayoutTimerRef.current);
+      saveLayoutTimerRef.current = null;
+    }
+    const rev = ++layoutRevisionRef.current;
+    pendingLayoutRef.current = true;
+    const current = sanitizePanelLayoutPrefs(panelPrefsRef.current);
+    saveStoredPanelLayoutPrefs(current, userId);
+    void persistPanelLayoutToServer(current, rev);
+  }, [persistPanelLayoutToServer, userId]);
+
+  // Sync saved panel layout from user's database account on load & tab focus/visibility
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+
+    const syncFromAccount = () => {
+      if (pendingLayoutRef.current) return;
+      void fetch("/api/settings", { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json: { panelLayoutConfig?: PanelLayoutPreferences } | null) => {
+          if (
+            cancelled ||
+            !json?.panelLayoutConfig ||
+            pendingLayoutRef.current
+          ) {
+            return;
+          }
+          const dbLayout = sanitizePanelLayoutPrefs(json.panelLayoutConfig);
+          saveStoredPanelLayoutPrefs(dbLayout, userId);
+          setPanelPrefs(dbLayout);
+          setLayoutSyncStatus("synced");
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  config: { ...prev.config, panelLayoutConfig: dbLayout },
+                }
+              : prev
+          );
+        })
+        .catch(() => undefined);
+    };
+
+    syncFromAccount();
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        syncFromAccount();
+      }
+    };
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
+  }, [userId]);
+
+  // Flush any pending debounced panel layout edit cleanly if component unmounts
+  useEffect(() => {
+    return () => {
+      if (saveLayoutTimerRef.current !== null) {
+        window.clearTimeout(saveLayoutTimerRef.current);
+        saveLayoutTimerRef.current = null;
+        void fetch("/api/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          keepalive: true,
+          body: JSON.stringify({
+            panelLayoutConfig: sanitizePanelLayoutPrefs(panelPrefsRef.current),
+          }),
+        }).catch(() => undefined);
+      }
+    };
+  }, []);
 
   const handleReset3DLive = useCallback(() => {
     const now = getIstParts();
@@ -305,6 +455,14 @@ export default function OverviewClient() {
           setClientCache(userId, `dashboard:${json.navigation.selectedDate}`, json);
           if (json.navigation.isToday) {
             setClientCache(userId, "dashboard:today", json);
+          }
+          if (json.config?.panelLayoutConfig && !pendingLayoutRef.current) {
+            const dbLayout = sanitizePanelLayoutPrefs(
+              json.config.panelLayoutConfig
+            );
+            saveStoredPanelLayoutPrefs(dbLayout, userId);
+            setPanelPrefs(dbLayout);
+            setLayoutSyncStatus("synced");
           }
           setData(json);
         }
@@ -967,7 +1125,9 @@ export default function OverviewClient() {
             voltageWarningV={config.voltageWarning}
             voltageThresholdV={config.voltageThreshold}
             prefs={panelPrefs}
-            onUpdateArraySide={handleUpdateArraySide}
+            syncStatus={layoutSyncStatus}
+            onUpdatePanelLayout={handleUpdatePanelLayout}
+            onSavePanelLayoutNow={handleSavePanelLayoutNow}
           />
         );
       })()}

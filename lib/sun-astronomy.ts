@@ -415,13 +415,6 @@ export type RoofFacingDirection =
   | "West"
   | "North";
 
-export interface SolarArraySideConfig {
-  rows: number;
-  cols: number;
-  facing: RoofFacingDirection;
-  tiltDeg: number;
-}
-
 /**
  * Estimates daylight simulated PV/AC curves cleanly when the user drags the time/date scrubber.
  * When no external CT sensor is installed (`hasExternalCt = false`), home load is never fabricated.

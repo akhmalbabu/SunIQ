@@ -1,11 +1,10 @@
-import type {
-  RoofFacingDirection,
-  SolarArraySideConfig,
-} from "@/lib/sun-astronomy";
+import type { RoofFacingDirection } from "@/lib/sun-astronomy";
 
 export interface PanelLayoutPreferences {
-  array1: SolarArraySideConfig;
-  array2: SolarArraySideConfig;
+  columnsCount: number;
+  rowsPerColumn: number[];
+  facing: RoofFacingDirection;
+  tiltDeg: number;
 }
 
 export const FACING_OPTIONS: RoofFacingDirection[] = [
@@ -17,11 +16,15 @@ export const FACING_OPTIONS: RoofFacingDirection[] = [
   "North",
 ];
 
-export const PANEL_LAYOUT_STORAGE_KEY = "suniq_3d_panel_layout_v2";
+export const PANEL_LAYOUT_STORAGE_KEY_PREFIX = "suniq_3d_panel_layout_v3";
+
+export const DEFAULT_ROWS_PER_COLUMN = [5, 4];
 
 export const DEFAULT_PANEL_LAYOUT_PREFS: PanelLayoutPreferences = {
-  array1: { rows: 1, cols: 5, facing: "South-East", tiltDeg: 12 },
-  array2: { rows: 1, cols: 4, facing: "South-East", tiltDeg: 14 },
+  columnsCount: 2,
+  rowsPerColumn: [5, 4],
+  facing: "South-East",
+  tiltDeg: 12,
 };
 
 export function clampPanelInt(
@@ -35,67 +38,186 @@ export function clampPanelInt(
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 
-export function sanitizeArraySideConfig(
-  raw: Partial<SolarArraySideConfig> | undefined,
-  fallback: SolarArraySideConfig,
-  minRowsCols: number
-): SolarArraySideConfig {
-  const facing =
-    raw?.facing && FACING_OPTIONS.includes(raw.facing)
-      ? raw.facing
+function defaultRowsForColumnIndex(index: number): number {
+  if (index === 0) return 5;
+  if (index === 1) return 4;
+  return 4;
+}
+
+export function sanitizePanelLayoutPrefs(
+  input: unknown,
+  fallback: PanelLayoutPreferences = DEFAULT_PANEL_LAYOUT_PREFS
+): PanelLayoutPreferences {
+  let rawObj: Record<string, unknown> | null = null;
+
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          rawObj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        rawObj = null;
+      }
+    }
+  } else if (input && typeof input === "object" && !Array.isArray(input)) {
+    rawObj = input as Record<string, unknown>;
+  }
+
+  if (!rawObj) {
+    return {
+      columnsCount: fallback.columnsCount,
+      rowsPerColumn: [...fallback.rowsPerColumn],
+      facing: fallback.facing,
+      tiltDeg: fallback.tiltDeg,
+    };
+  }
+
+  const rawRows = Array.isArray(rawObj.rowsPerColumn) ? rawObj.rowsPerColumn : null;
+  const columnsCount = clampPanelInt(
+    rawObj.columnsCount ?? rawRows?.length,
+    1,
+    10,
+    fallback.columnsCount
+  );
+
+  const rowsPerColumn: number[] = [];
+  for (let i = 0; i < columnsCount; i++) {
+    const candidate = rawRows?.[i];
+    const colFallback =
+      fallback.rowsPerColumn[i] ?? defaultRowsForColumnIndex(i);
+    rowsPerColumn.push(clampPanelInt(candidate, 1, 10, colFallback));
+  }
+
+  const rawFacing = rawObj.facing;
+  const facing: RoofFacingDirection =
+    typeof rawFacing === "string" &&
+    FACING_OPTIONS.includes(rawFacing as RoofFacingDirection)
+      ? (rawFacing as RoofFacingDirection)
       : fallback.facing;
+
+  const tiltDeg = clampPanelInt(rawObj.tiltDeg, 0, 45, fallback.tiltDeg);
+
   return {
-    rows: clampPanelInt(raw?.rows, minRowsCols, 10, fallback.rows),
-    cols: clampPanelInt(raw?.cols, minRowsCols, 10, fallback.cols),
+    columnsCount,
+    rowsPerColumn,
     facing,
-    tiltDeg: clampPanelInt(raw?.tiltDeg, 0, 45, fallback.tiltDeg),
+    tiltDeg,
   };
 }
 
-export function loadStoredPanelLayoutPrefs(): PanelLayoutPreferences {
-  if (typeof window === "undefined") return DEFAULT_PANEL_LAYOUT_PREFS;
+export function updateColumnsCount(
+  prefs: PanelLayoutPreferences,
+  nextCountRaw: number
+): PanelLayoutPreferences {
+  const columnsCount = clampPanelInt(nextCountRaw, 1, 10, prefs.columnsCount);
+  const rowsPerColumn: number[] = [];
+  for (let i = 0; i < columnsCount; i++) {
+    rowsPerColumn.push(
+      clampPanelInt(
+        prefs.rowsPerColumn[i],
+        1,
+        10,
+        defaultRowsForColumnIndex(i)
+      )
+    );
+  }
+  return {
+    ...prefs,
+    columnsCount,
+    rowsPerColumn,
+  };
+}
+
+export function updateColumnRows(
+  prefs: PanelLayoutPreferences,
+  columnIndex: number,
+  nextRowsRaw: number
+): PanelLayoutPreferences {
+  if (columnIndex < 0 || columnIndex >= prefs.columnsCount) {
+    return prefs;
+  }
+  const rowsPerColumn = [...prefs.rowsPerColumn];
+  rowsPerColumn[columnIndex] = clampPanelInt(
+    nextRowsRaw,
+    1,
+    10,
+    defaultRowsForColumnIndex(columnIndex)
+  );
+  return {
+    ...prefs,
+    rowsPerColumn,
+  };
+}
+
+export function getPanelLayoutStorageKey(userId?: string | null): string {
+  return userId
+    ? `${PANEL_LAYOUT_STORAGE_KEY_PREFIX}_${userId}`
+    : PANEL_LAYOUT_STORAGE_KEY_PREFIX;
+}
+
+export function loadStoredPanelLayoutPrefs(
+  userId?: string | null
+): PanelLayoutPreferences {
+  if (typeof window === "undefined") {
+    return sanitizePanelLayoutPrefs(null);
+  }
   try {
-    const raw = window.localStorage.getItem(PANEL_LAYOUT_STORAGE_KEY);
-    if (!raw) return DEFAULT_PANEL_LAYOUT_PREFS;
-    const parsed = JSON.parse(raw) as Partial<PanelLayoutPreferences>;
-    return {
-      array1: sanitizeArraySideConfig(
-        parsed.array1,
-        DEFAULT_PANEL_LAYOUT_PREFS.array1,
-        1
-      ),
-      array2: sanitizeArraySideConfig(
-        parsed.array2,
-        DEFAULT_PANEL_LAYOUT_PREFS.array2,
-        0
-      ),
-    };
+    const raw = window.localStorage.getItem(getPanelLayoutStorageKey(userId));
+    if (!raw) return sanitizePanelLayoutPrefs(null);
+    return sanitizePanelLayoutPrefs(raw);
   } catch {
-    return DEFAULT_PANEL_LAYOUT_PREFS;
+    return sanitizePanelLayoutPrefs(null);
   }
 }
 
-export function saveStoredPanelLayoutPrefs(prefs: PanelLayoutPreferences): void {
+export function saveStoredPanelLayoutPrefs(
+  prefs: PanelLayoutPreferences,
+  userId?: string | null
+): void {
+  if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(PANEL_LAYOUT_STORAGE_KEY, JSON.stringify(prefs));
+    const sanitized = sanitizePanelLayoutPrefs(prefs);
+    window.localStorage.setItem(
+      getPanelLayoutStorageKey(userId),
+      JSON.stringify(sanitized)
+    );
   } catch {
     // ignore storage quota errors
   }
 }
 
+export function serializePanelLayoutPrefs(input: unknown): string {
+  return JSON.stringify(sanitizePanelLayoutPrefs(input));
+}
+
 export function summarizePanelLayout(prefs: PanelLayoutPreferences): {
-  sideACount: number;
-  sideBActive: boolean;
-  sideBCount: number;
+  columnsCount: number;
+  rowsPerColumn: number[];
+  maxRows: number;
   totalPanels: number;
+  breakdownLabel: string;
   compactLabel: string;
+  singleRoofBadge: string;
 } {
-  const sideACount = prefs.array1.rows * prefs.array1.cols;
-  const sideBActive = prefs.array2.rows > 0 && prefs.array2.cols > 0;
-  const sideBCount = sideBActive ? prefs.array2.rows * prefs.array2.cols : 0;
-  const totalPanels = sideACount + sideBCount;
-  const compactLabel = sideBActive
-    ? `${prefs.array1.cols}×${prefs.array1.rows} + ${prefs.array2.cols}×${prefs.array2.rows}`
-    : `${prefs.array1.cols}×${prefs.array1.rows}`;
-  return { sideACount, sideBActive, sideBCount, totalPanels, compactLabel };
+  const sanitized = sanitizePanelLayoutPrefs(prefs);
+  const totalPanels = sanitized.rowsPerColumn.reduce((sum, r) => sum + r, 0);
+  const maxRows = Math.max(...sanitized.rowsPerColumn, 1);
+  const breakdownLabel = sanitized.rowsPerColumn.join(" + ");
+  const compactLabel = `${totalPanels}P (${sanitized.rowsPerColumn.join("+")})`;
+  const singleRoofBadge = `Total: ${totalPanels} Panel${
+    totalPanels === 1 ? "" : "s"
+  } (${breakdownLabel}) on Single Roof`;
+
+  return {
+    columnsCount: sanitized.columnsCount,
+    rowsPerColumn: sanitized.rowsPerColumn,
+    maxRows,
+    totalPanels,
+    breakdownLabel,
+    compactLabel,
+    singleRoofBadge,
+  };
 }

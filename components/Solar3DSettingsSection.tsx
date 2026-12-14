@@ -3,12 +3,17 @@
 import { useState } from "react";
 import {
   Activity,
+  AlertCircle,
   CalendarDays,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
+  Cloud,
   LayoutGrid,
+  Loader2,
   RotateCcw,
+  Save,
   SlidersHorizontal,
 } from "lucide-react";
 import {
@@ -16,11 +21,12 @@ import {
   PanelLayoutPreferences,
   clampPanelInt,
   summarizePanelLayout,
+  updateColumnRows,
+  updateColumnsCount,
 } from "@/lib/solar-3d-config";
-import type {
-  RoofFacingDirection,
-  SolarArraySideConfig,
-} from "@/lib/sun-astronomy";
+import type { RoofFacingDirection } from "@/lib/sun-astronomy";
+
+export type PanelLayoutSyncStatus = "synced" | "saving" | "error";
 
 interface Solar3DSettingsSectionProps {
   simMode: boolean;
@@ -41,11 +47,13 @@ interface Solar3DSettingsSectionProps {
   voltageWarningV: number;
   voltageThresholdV: number;
   prefs: PanelLayoutPreferences;
-  onUpdateArraySide: (
-    side: "array1" | "array2",
-    patch: Partial<SolarArraySideConfig>
-  ) => void;
+  syncStatus: PanelLayoutSyncStatus;
+  onUpdatePanelLayout: (next: PanelLayoutPreferences) => void;
+  onSavePanelLayoutNow: () => void;
 }
+
+const COLUMN_COUNT_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+const ROW_COUNT_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
 export function Solar3DSettingsSection({
   simMode,
@@ -66,7 +74,9 @@ export function Solar3DSettingsSection({
   voltageWarningV,
   voltageThresholdV,
   prefs,
-  onUpdateArraySide,
+  syncStatus,
+  onUpdatePanelLayout,
+  onSavePanelLayoutNow,
 }: Solar3DSettingsSectionProps) {
   const [open, setOpen] = useState(false);
   const summary = summarizePanelLayout(prefs);
@@ -98,7 +108,7 @@ export function Solar3DSettingsSection({
         <div className="flex items-center gap-2 shrink-0">
           <span className="hidden sm:inline text-[11px] font-medium text-slate-500 dark:text-zinc-400 tabular-nums">
             {simMode ? `Sim · ${time12h}` : "Live"} · {summary.totalPanels} Panels (
-            {summary.compactLabel})
+            {summary.breakdownLabel})
           </span>
           {open ? (
             <ChevronUp className="h-4 w-4 text-slate-500" />
@@ -204,189 +214,161 @@ export function Solar3DSettingsSection({
             </div>
           </div>
 
-          {/* Custom 2-Array (Rows × Cols + Facing + Tilt) Configurator */}
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-zinc-50">
-                <LayoutGrid className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>3D Rooftop Array Layout</span>
-              </span>
-              <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
-                {summary.totalPanels} Panels • {summary.compactLabel}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {/* Roof Array 1 (Side A) */}
-              <div className="rounded-xl liquid-subcard p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-800 dark:text-zinc-100">
-                    Roof Array 1 (Side A)
-                  </span>
-                  <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
-                    {prefs.array1.cols}×{prefs.array1.rows} = {summary.sideACount} panels
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <label className="space-y-0.5">
-                    <span className="block text-[10px] text-slate-500 dark:text-zinc-400">
-                      Rows (1–10)
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10}
-                      value={prefs.array1.rows}
-                      onChange={(e) =>
-                        onUpdateArraySide("array1", {
-                          rows: clampPanelInt(e.target.value, 1, 10, 1),
-                        })
-                      }
-                      className="w-full rounded-lg liquid-subcard px-2 py-1 text-xs tabular-nums"
-                    />
-                  </label>
-                  <label className="space-y-0.5">
-                    <span className="block text-[10px] text-slate-500 dark:text-zinc-400">
-                      Cols (1–10)
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10}
-                      value={prefs.array1.cols}
-                      onChange={(e) =>
-                        onUpdateArraySide("array1", {
-                          cols: clampPanelInt(e.target.value, 1, 10, 5),
-                        })
-                      }
-                      className="w-full rounded-lg liquid-subcard px-2 py-1 text-xs tabular-nums"
-                    />
-                  </label>
-                  <label className="space-y-0.5">
-                    <span className="block text-[10px] text-slate-500 dark:text-zinc-400">
-                      Facing
-                    </span>
-                    <select
-                      value={prefs.array1.facing}
-                      onChange={(e) =>
-                        onUpdateArraySide("array1", {
-                          facing: e.target.value as RoofFacingDirection,
-                        })
-                      }
-                      className="w-full rounded-lg liquid-subcard px-1.5 py-1 text-xs"
-                    >
-                      {FACING_OPTIONS.map((dir) => (
-                        <option key={dir} value={dir}>
-                          {dir}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="space-y-0.5">
-                    <span className="block text-[10px] text-slate-500 dark:text-zinc-400">
-                      Tilt (0°–45°)
-                    </span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={45}
-                      value={prefs.array1.tiltDeg}
-                      onChange={(e) =>
-                        onUpdateArraySide("array1", {
-                          tiltDeg: clampPanelInt(e.target.value, 0, 45, 12),
-                        })
-                      }
-                      className="w-full rounded-lg liquid-subcard px-2 py-1 text-xs tabular-nums"
-                    />
-                  </label>
-                </div>
+          {/* Single-Roof Column-by-Column Configurator (Account-Synced) */}
+          <div className="rounded-xl liquid-subcard p-3 sm:p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-zinc-50">
+                  <LayoutGrid className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Single-Roof Panel Layout</span>
+                </span>
+                <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                  {summary.singleRoofBadge}
+                </span>
               </div>
 
-              {/* Roof Array 2 (Side B — Optional) */}
-              <div className="rounded-xl liquid-subcard p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-800 dark:text-zinc-100">
-                    Roof Array 2 (Side B · Optional)
-                  </span>
-                  <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 tabular-nums">
-                    {summary.sideBActive
-                      ? `${prefs.array2.cols}×${prefs.array2.rows} = ${summary.sideBCount} panels`
-                      : "Hidden (Single Roof)"}
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <label className="space-y-0.5">
-                    <span className="block text-[10px] text-slate-500 dark:text-zinc-400">
-                      Rows (0–10)
-                    </span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={10}
-                      value={prefs.array2.rows}
-                      onChange={(e) =>
-                        onUpdateArraySide("array2", {
-                          rows: clampPanelInt(e.target.value, 0, 10, 1),
-                        })
-                      }
-                      className="w-full rounded-lg liquid-subcard px-2 py-1 text-xs tabular-nums"
-                    />
-                  </label>
-                  <label className="space-y-0.5">
-                    <span className="block text-[10px] text-slate-500 dark:text-zinc-400">
-                      Cols (0–10)
-                    </span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={10}
-                      value={prefs.array2.cols}
-                      onChange={(e) =>
-                        onUpdateArraySide("array2", {
-                          cols: clampPanelInt(e.target.value, 0, 10, 4),
-                        })
-                      }
-                      className="w-full rounded-lg liquid-subcard px-2 py-1 text-xs tabular-nums"
-                    />
-                  </label>
-                  <label className="space-y-0.5">
-                    <span className="block text-[10px] text-slate-500 dark:text-zinc-400">
-                      Facing
+              <div className="flex items-center gap-2">
+                {/* Account Sync Status Indicator */}
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+                    syncStatus === "saving"
+                      ? "border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                      : syncStatus === "error"
+                      ? "border-red-500/35 bg-red-500/15 text-red-700 dark:text-red-300"
+                      : "border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  }`}
+                >
+                  {syncStatus === "saving" ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>Saving...</span>
+                    </>
+                  ) : syncStatus === "error" ? (
+                    <>
+                      <AlertCircle className="h-3 w-3" />
+                      <span>Sync Pending</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="h-3 w-3" />
+                      <span>Synced to Account</span>
+                    </>
+                  )}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={onSavePanelLayoutNow}
+                  disabled={syncStatus === "saving"}
+                  className="liquid-press inline-flex items-center gap-1 rounded-full border border-slate-300/70 dark:border-white/15 bg-white/70 dark:bg-white/[0.08] px-2.5 py-0.5 text-[11px] font-semibold text-slate-800 dark:text-zinc-100 disabled:opacity-60"
+                >
+                  <Cloud className="h-3 w-3 text-emerald-600 dark:text-emerald-400 hidden sm:inline" />
+                  <Save className="h-3 w-3 text-emerald-600 dark:text-emerald-400 sm:hidden" />
+                  <span>Save Layout</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Single Roof Parameters: Columns Count + Roof Facing + Roof Tilt */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <label className="space-y-1">
+                <span className="block text-[10px] font-medium text-slate-500 dark:text-zinc-400">
+                  Number of Columns on Roof
+                </span>
+                <select
+                  value={prefs.columnsCount}
+                  onChange={(e) =>
+                    onUpdatePanelLayout(
+                      updateColumnsCount(prefs, Number(e.target.value))
+                    )
+                  }
+                  aria-label="Number of Columns on Roof"
+                  className="w-full rounded-lg liquid-subcard px-2.5 py-1.5 text-xs font-semibold tabular-nums text-slate-900 dark:text-zinc-100"
+                >
+                  {COLUMN_COUNT_OPTIONS.map((count) => (
+                    <option key={count} value={count}>
+                      {count} {count === 1 ? "Column" : "Columns"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="block text-[10px] font-medium text-slate-500 dark:text-zinc-400">
+                  Roof Facing
+                </span>
+                <select
+                  value={prefs.facing}
+                  onChange={(e) =>
+                    onUpdatePanelLayout({
+                      ...prefs,
+                      facing: e.target.value as RoofFacingDirection,
+                    })
+                  }
+                  aria-label="Single roof facing direction"
+                  className="w-full rounded-lg liquid-subcard px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-zinc-100"
+                >
+                  {FACING_OPTIONS.map((dir) => (
+                    <option key={dir} value={dir}>
+                      {dir}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="block text-[10px] font-medium text-slate-500 dark:text-zinc-400">
+                  Roof Tilt (0°–45°)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={45}
+                  value={prefs.tiltDeg}
+                  onChange={(e) =>
+                    onUpdatePanelLayout({
+                      ...prefs,
+                      tiltDeg: clampPanelInt(e.target.value, 0, 45, 12),
+                    })
+                  }
+                  aria-label="Single roof tilt angle"
+                  className="w-full rounded-lg liquid-subcard px-2.5 py-1.5 text-xs font-semibold tabular-nums text-slate-900 dark:text-zinc-100"
+                />
+              </label>
+            </div>
+
+            {/* Per-Column Row Selectors */}
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-medium uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                Rows per Column (Aligned Along Bottom Eave)
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
+                {prefs.rowsPerColumn.map((rowCount, colIndex) => (
+                  <label
+                    key={colIndex}
+                    className="rounded-lg border border-slate-200/70 dark:border-white/[0.08] bg-white/50 dark:bg-white/[0.03] px-2.5 py-2 space-y-1"
+                  >
+                    <span className="block text-[10px] font-medium text-slate-600 dark:text-zinc-300 tabular-nums">
+                      Column {colIndex + 1} Rows
                     </span>
                     <select
-                      value={prefs.array2.facing}
+                      value={rowCount}
                       onChange={(e) =>
-                        onUpdateArraySide("array2", {
-                          facing: e.target.value as RoofFacingDirection,
-                        })
+                        onUpdatePanelLayout(
+                          updateColumnRows(prefs, colIndex, Number(e.target.value))
+                        )
                       }
-                      className="w-full rounded-lg liquid-subcard px-1.5 py-1 text-xs"
+                      aria-label={`Column ${colIndex + 1} Rows`}
+                      className="w-full rounded-md liquid-subcard px-2 py-1 text-xs font-semibold tabular-nums text-slate-900 dark:text-zinc-100"
                     >
-                      {FACING_OPTIONS.map((dir) => (
-                        <option key={dir} value={dir}>
-                          {dir}
+                      {ROW_COUNT_OPTIONS.map((rows) => (
+                        <option key={rows} value={rows}>
+                          {rows} {rows === 1 ? "Row" : "Rows"}
                         </option>
                       ))}
                     </select>
                   </label>
-                  <label className="space-y-0.5">
-                    <span className="block text-[10px] text-slate-500 dark:text-zinc-400">
-                      Tilt (0°–45°)
-                    </span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={45}
-                      value={prefs.array2.tiltDeg}
-                      onChange={(e) =>
-                        onUpdateArraySide("array2", {
-                          tiltDeg: clampPanelInt(e.target.value, 0, 45, 14),
-                        })
-                      }
-                      className="w-full rounded-lg liquid-subcard px-2 py-1 text-xs tabular-nums"
-                    />
-                  </label>
-                </div>
+                ))}
               </div>
             </div>
           </div>

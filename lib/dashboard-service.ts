@@ -18,6 +18,7 @@ import {
   computeSunriseSunsetForDate,
   resolvePlantCoordinates,
 } from "./sun-astronomy";
+import { sanitizePanelLayoutPrefs } from "./solar-3d-config";
 import {
   formatIstDateFull,
   formatIstDateTime12h,
@@ -781,6 +782,7 @@ export async function getCompleteDashboardSnapshot(options: {
       longitude: config.longitude,
       panelTilt: config.panelTilt,
       panelAzimuth: config.panelAzimuth,
+      panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
       efficiencyCalFactor: weather.efficiencyCalFactor,
       voltageNominal: config.voltageNominal,
       voltageWarning: config.voltageWarning,

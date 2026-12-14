@@ -217,7 +217,7 @@ export function PowerFlowCard({
     voltageThresholdV,
     dayEnergyKwh,
     efficiencyPct: displayEffPct,
-    layoutSummary: `${layout.totalPanels} Panels • ${layout.compactLabel}`,
+    layoutSummary: `${layout.totalPanels} Panels (${layout.breakdownLabel})`,
     seasonLabel: solarPos.season,
     elevationDeg: solarPos.elevationDeg,
     azimuthDeg: solarPos.azimuthDeg,
@@ -301,8 +301,7 @@ export function PowerFlowCard({
             importW={displayImportW}
             gridVoltageV={gridVoltageV}
             voltageThresholdV={voltageThresholdV}
-            array1={panelPrefs.array1}
-            array2={panelPrefs.array2}
+            panelLayout={panelPrefs}
             onWebGLFailure={(msg) => setWebglError(msg)}
           />
 
@@ -320,7 +319,7 @@ export function PowerFlowCard({
                 {fmtKw(displayPvDcW)}
               </div>
               <div className="text-[10px] text-slate-500 dark:text-zinc-400 tabular-nums truncate">
-                {dayEnergyKwh.toFixed(2)} kWh • {layout.compactLabel} ({layout.totalPanels}P)
+                {dayEnergyKwh.toFixed(2)} kWh • {layout.compactLabel}
               </div>
             </div>
           </div>

@@ -4,10 +4,13 @@ import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import {
+  type PanelLayoutPreferences,
+  sanitizePanelLayoutPrefs,
+} from "@/lib/solar-3d-config";
+import {
   computeSunPathPoints,
   solarAnglesToWorldPoint,
   type RoofFacingDirection,
-  type SolarArraySideConfig,
 } from "@/lib/sun-astronomy";
 
 export interface Solar3DSceneProps {
@@ -28,8 +31,7 @@ export interface Solar3DSceneProps {
   importW: number;
   gridVoltageV: number;
   voltageThresholdV: number;
-  array1: SolarArraySideConfig;
-  array2: SolarArraySideConfig;
+  panelLayout: PanelLayoutPreferences;
   onWebGLFailure?: (reason: string) => void;
 }
 
@@ -127,10 +129,13 @@ function facingToYawRad(facing: RoofFacingDirection): number {
   }
 }
 
-function buildRoofDeckAndPanelGrid(params: {
-  rows: number;
-  cols: number;
-  isPrimary: boolean;
+/**
+ * Builds ONE primary sloped roof plane dynamically sized to fit `columnsCount` side-by-side
+ * columns and `max(...rowsPerColumn)` stacked panels with comfortable margins on all sides.
+ * Shorter columns align flush along the bottom/eave edge (+Z local) and stack up toward ridge (-Z).
+ */
+function buildSingleRoofAndColumns(params: {
+  layout: PanelLayoutPreferences;
   roofBaseMat: THREE.Material;
   frameMat: THREE.Material;
   cellMat: THREE.Material;
@@ -139,33 +144,41 @@ function buildRoofDeckAndPanelGrid(params: {
   geometries: THREE.BufferGeometry[];
   deckW: number;
   deckD: number;
+  columnLocalTargets: THREE.Vector3[];
+  dcJunctionLocal: THREE.Vector3;
 } {
+  const safe = sanitizePanelLayoutPrefs(params.layout);
+  const cols = safe.columnsCount;
+  const rowsPerCol = safe.rowsPerColumn;
+  const maxRows = Math.max(...rowsPerCol, 1);
+
   const group = new THREE.Group();
   const geometries: THREE.BufferGeometry[] = [];
-  const safeRows = Math.min(10, Math.max(1, Math.round(params.rows)));
-  const safeCols = Math.min(10, Math.max(1, Math.round(params.cols)));
 
-  const maxDeckW = params.isPrimary ? 4.1 : 3.6;
-  const maxDeckD = params.isPrimary ? 1.98 : 1.58;
-  const margin = 0.2;
-  const gap = Math.max(0.02, Math.min(0.08, 0.24 / Math.max(safeRows, safeCols)));
-  const availW = maxDeckW - margin * 2;
-  const availD = maxDeckD - margin * 2;
+  const marginX = 0.28;
+  const marginZ = 0.24;
+  const minDeckW = 4.35;
+  const minDeckD = 3.25;
+  const maxDeckW = 5.45;
+  const maxDeckD = 4.05;
 
-  const cellW = (availW - (safeCols - 1) * gap) / safeCols;
-  const cellD = (availD - (safeRows - 1) * gap) / safeRows;
-  const panelW = Math.min(0.7, cellW);
-  const panelD = Math.min(0.95, cellD);
+  const gapX = Math.max(0.035, Math.min(0.14, 0.3 / cols));
+  const gapZ = Math.max(0.025, Math.min(0.08, 0.22 / maxRows));
 
-  const deckW = Math.max(
-    params.isPrimary ? 2.6 : 2.1,
-    Math.min(4.35, safeCols * panelW + (safeCols - 1) * gap + margin * 2)
-  );
-  const deckD = Math.max(
-    0.95,
-    Math.min(2.2, safeRows * panelD + (safeRows - 1) * gap + margin * 2)
-  );
-  const deckThickness = 0.11;
+  const availMaxW = maxDeckW - marginX * 2;
+  const availMaxD = maxDeckD - marginZ * 2;
+  const cellW = (availMaxW - (cols - 1) * gapX) / cols;
+  const cellD = (availMaxD - (maxRows - 1) * gapZ) / maxRows;
+
+  const panelW = Math.min(1.18, cellW);
+  const panelD = Math.min(0.56, cellD);
+
+  const gridWidth = cols * panelW + (cols - 1) * gapX;
+  const maxGridDepth = maxRows * panelD + (maxRows - 1) * gapZ;
+
+  const deckW = Math.max(minDeckW, gridWidth + marginX * 2);
+  const deckD = Math.max(minDeckD, maxGridDepth + marginZ * 2);
+  const deckThickness = 0.12;
 
   const deckGeo = new THREE.BoxGeometry(deckW, deckThickness, deckD);
   const deckMesh = new THREE.Mesh(deckGeo, params.roofBaseMat);
@@ -173,7 +186,7 @@ function buildRoofDeckAndPanelGrid(params: {
   deckMesh.receiveShadow = true;
   group.add(deckMesh);
 
-  const frameDepth = 0.04;
+  const frameDepth = 0.042;
   const frameGeo = new THREE.BoxGeometry(panelW, frameDepth, panelD);
   const cellGeo = new THREE.BoxGeometry(
     panelW * 0.9,
@@ -182,15 +195,21 @@ function buildRoofDeckAndPanelGrid(params: {
   );
   geometries.push(deckGeo, frameGeo, cellGeo);
 
-  const gridWidth = safeCols * panelW + (safeCols - 1) * gap;
-  const gridDepth = safeRows * panelD + (safeRows - 1) * gap;
+  // Align every column cleanly along the bottom/eave edge (+Z = deckD/2 - marginZ)
+  const eaveRowCenterZ = deckD / 2 - marginZ - panelD / 2;
+  const columnLocalTargets: THREE.Vector3[] = [];
 
-  for (let r = 0; r < safeRows; r++) {
-    const zOffset = -gridDepth / 2 + panelD / 2 + r * (panelD + gap);
-    for (let c = 0; c < safeCols; c++) {
-      const xOffset = -gridWidth / 2 + panelW / 2 + c * (panelW + gap);
+  for (let c = 0; c < cols; c++) {
+    const colRows = rowsPerCol[c] ?? 1;
+    const xOffset = -gridWidth / 2 + panelW / 2 + c * (panelW + gapX);
+    let colZSum = 0;
+
+    for (let r = 0; r < colRows; r++) {
+      const zOffset = eaveRowCenterZ - r * (panelD + gapZ);
+      colZSum += zOffset;
+
       const panelHolder = new THREE.Group();
-      panelHolder.position.set(xOffset, deckThickness / 2 + 0.03, zOffset);
+      panelHolder.position.set(xOffset, deckThickness / 2 + 0.032, zOffset);
 
       const frameMesh = new THREE.Mesh(frameGeo, params.frameMat);
       frameMesh.castShadow = true;
@@ -202,9 +221,26 @@ function buildRoofDeckAndPanelGrid(params: {
       panelHolder.add(frameMesh, cellMesh);
       group.add(panelHolder);
     }
+
+    columnLocalTargets.push(
+      new THREE.Vector3(xOffset, deckThickness / 2 + 0.08, colZSum / colRows)
+    );
   }
 
-  return { group, geometries, deckW, deckD };
+  const dcJunctionLocal = new THREE.Vector3(
+    Math.min(deckW * 0.34, 1.55),
+    -deckThickness / 2 - 0.02,
+    0
+  );
+
+  return {
+    group,
+    geometries,
+    deckW,
+    deckD,
+    columnLocalTargets,
+    dcJunctionLocal,
+  };
 }
 
 function disposeObjectSubtree(root: THREE.Object3D) {
@@ -244,10 +280,7 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       sunriseMinute?: number,
       sunsetMinute?: number
     ) => void;
-    rebuildArrays?: (
-      array1: SolarArraySideConfig,
-      array2: SolarArraySideConfig
-    ) => void;
+    rebuildSingleRoof?: (layout: PanelLayoutPreferences) => void;
   }>({});
 
   useEffect(() => {
@@ -572,20 +605,16 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     inverterGroup.add(invLed);
 
     // ------------------------------------------------------------------
-    // 3. DUAL-SLOPE ROOF + CUSTOMIZABLE (ROWS × COLS) ARRAYS A & B
+    // 3. SINGLE-ROOF SLOPE + SIDE-BY-SIDE COLUMNS (DYNAMIC SCALE)
     // ------------------------------------------------------------------
     const roofBaseMat = new THREE.MeshStandardMaterial({
       color: 0x334155,
       roughness: 0.72,
     });
 
-    const primaryRoofPivot = new THREE.Group();
-    primaryRoofPivot.rotation.order = "YXZ";
-    houseGroup.add(primaryRoofPivot);
-
-    const secondaryRoofPivot = new THREE.Group();
-    secondaryRoofPivot.rotation.order = "YXZ";
-    houseGroup.add(secondaryRoofPivot);
+    const singleRoofPivot = new THREE.Group();
+    singleRoofPivot.rotation.order = "YXZ";
+    houseGroup.add(singleRoofPivot);
 
     const cellTexture = createSolarCellTexture();
     const panelFrameMat = new THREE.MeshStandardMaterial({
@@ -599,85 +628,83 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       metalness: 0.55,
     });
 
-    let primaryDeckAndPanels: THREE.Group | null = null;
-    let secondaryDeckAndPanels: THREE.Group | null = null;
-    let primaryGeos: THREE.BufferGeometry[] = [];
-    let secondaryGeos: THREE.BufferGeometry[] = [];
-    let hasActiveSideB = true;
-    const targetRoofCenter1 = new THREE.Vector3(-0.65, 2.58, -0.65);
-    const targetRoofCenter2 = new THREE.Vector3(-0.45, 2.2, 0.8);
+    const inverterInWorld = new THREE.Vector3(1.47, 1.38, -0.07);
+    const tubeMatDc = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.42,
+    });
 
-    const rebuildArrays = (
-      arr1: SolarArraySideConfig,
-      arr2: SolarArraySideConfig
-    ) => {
-      if (primaryDeckAndPanels) {
-        primaryRoofPivot.remove(primaryDeckAndPanels);
-        primaryGeos.forEach((g) => g.dispose());
-        primaryGeos = [];
+    let roofDeckAndPanels: THREE.Group | null = null;
+    let roofGeos: THREE.BufferGeometry[] = [];
+    let columnTargetsWorld: THREE.Vector3[] = [new THREE.Vector3(-0.65, 2.7, -0.15)];
+    let dcCurve: THREE.CatmullRomCurve3 = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.4, 2.5, -0.15),
+      new THREE.Vector3(1.2, 2.1, -0.1),
+      inverterInWorld.clone(),
+    ]);
+    let dcTubeMesh: THREE.Mesh | null = null;
+    let dcTubeGeo: THREE.BufferGeometry | null = null;
+
+    const rebuildSingleRoof = (layout: PanelLayoutPreferences) => {
+      if (roofDeckAndPanels) {
+        singleRoofPivot.remove(roofDeckAndPanels);
+        roofGeos.forEach((g) => g.dispose());
+        roofGeos = [];
       }
-      if (secondaryDeckAndPanels) {
-        secondaryRoofPivot.remove(secondaryDeckAndPanels);
-        secondaryGeos.forEach((g) => g.dispose());
-        secondaryGeos = [];
+      if (dcTubeMesh) {
+        scene.remove(dcTubeMesh);
+        dcTubeGeo?.dispose();
+        dcTubeMesh = null;
+        dcTubeGeo = null;
       }
 
-      const showSideB = arr2.rows > 0 && arr2.cols > 0;
-      hasActiveSideB = showSideB;
-
-      const built1 = buildRoofDeckAndPanelGrid({
-        rows: arr1.rows,
-        cols: arr1.cols,
-        isPrimary: true,
+      const safeLayout = sanitizePanelLayoutPrefs(layout);
+      const built = buildSingleRoofAndColumns({
+        layout: safeLayout,
         roofBaseMat,
         frameMat: panelFrameMat,
         cellMat: panelCellMat,
       });
-      primaryDeckAndPanels = built1.group;
-      primaryGeos = built1.geometries;
-      primaryRoofPivot.add(primaryDeckAndPanels);
+      roofDeckAndPanels = built.group;
+      roofGeos = built.geometries;
+      singleRoofPivot.add(roofDeckAndPanels);
 
-      const tilt1Rad = (Math.min(45, Math.max(0, arr1.tiltDeg)) * Math.PI) / 180;
-      primaryRoofPivot.position.set(
-        -0.12,
-        2.42 + Math.sin(tilt1Rad) * (built1.deckD * 0.42),
-        showSideB ? -0.58 : -0.1
+      const tiltRad = (Math.min(45, Math.max(0, safeLayout.tiltDeg)) * Math.PI) / 180;
+      singleRoofPivot.position.set(
+        0,
+        2.38 + Math.sin(tiltRad) * (built.deckD * 0.5),
+        0
       );
-      primaryRoofPivot.rotation.set(tilt1Rad, facingToYawRad(arr1.facing), 0);
-
-      if (showSideB) {
-        secondaryRoofPivot.visible = true;
-        const built2 = buildRoofDeckAndPanelGrid({
-          rows: arr2.rows,
-          cols: arr2.cols,
-          isPrimary: false,
-          roofBaseMat,
-          frameMat: panelFrameMat,
-          cellMat: panelCellMat,
-        });
-        secondaryDeckAndPanels = built2.group;
-        secondaryGeos = built2.geometries;
-        secondaryRoofPivot.add(secondaryDeckAndPanels);
-
-        const tilt2Rad = (Math.min(45, Math.max(0, arr2.tiltDeg)) * Math.PI) / 180;
-        secondaryRoofPivot.position.set(
-          0.16,
-          2.08 + Math.sin(tilt2Rad) * (built2.deckD * 0.42),
-          0.95
-        );
-        secondaryRoofPivot.rotation.set(tilt2Rad, facingToYawRad(arr2.facing), 0);
-      } else {
-        secondaryRoofPivot.visible = false;
-        secondaryDeckAndPanels = null;
-      }
+      singleRoofPivot.rotation.set(tiltRad, facingToYawRad(safeLayout.facing), 0);
 
       houseGroup.updateMatrixWorld(true);
-      primaryRoofPivot.getWorldPosition(targetRoofCenter1);
-      secondaryRoofPivot.getWorldPosition(targetRoofCenter2);
-    };
+      columnTargetsWorld = built.columnLocalTargets.map((pt) =>
+        singleRoofPivot.localToWorld(pt.clone())
+      );
+      if (columnTargetsWorld.length === 0) {
+        columnTargetsWorld = [
+          singleRoofPivot.getWorldPosition(new THREE.Vector3()),
+        ];
+      }
 
-    rebuildArrays(stateRef.current.array1, stateRef.current.array2);
-    dynamicHandlersRef.current.rebuildArrays = rebuildArrays;
+      const roofExitWorld = singleRoofPivot.localToWorld(
+        built.dcJunctionLocal.clone()
+      );
+      dcCurve = new THREE.CatmullRomCurve3([
+        roofExitWorld,
+        new THREE.Vector3(
+          (roofExitWorld.x + inverterInWorld.x) * 0.55 + 0.15,
+          (roofExitWorld.y + inverterInWorld.y) * 0.55,
+          (roofExitWorld.z + inverterInWorld.z) * 0.5
+        ),
+        new THREE.Vector3(1.47, 1.78, -0.11),
+        inverterInWorld.clone(),
+      ]);
+      dcTubeGeo = new THREE.TubeGeometry(dcCurve, 28, 0.036, 8, false);
+      dcTubeMesh = new THREE.Mesh(dcTubeGeo, tubeMatDc);
+      scene.add(dcTubeMesh);
+    };
 
     // ------------------------------------------------------------------
     // 4. 3D KSEB NET METER & UTILITY POLE (Right / East Side)
@@ -742,6 +769,10 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     );
     meterScreen.position.set(-0.35, 1.32, 0.44);
     ksebGroup.add(meterScreen);
+
+    // Build initial single roof & DC tube now that scene items exist
+    rebuildSingleRoof(stateRef.current.panelLayout);
+    dynamicHandlersRef.current.rebuildSingleRoof = rebuildSingleRoof;
 
     // ------------------------------------------------------------------
     // 5. SINGLE DYNAMIC SUN-PATH + WEATHER CLOUDS (ZERO EXTRA ARCS)
@@ -849,21 +880,7 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     // ------------------------------------------------------------------
     // 6. ANIMATED 3D ENERGY CIRCULATION TUBES & FLOW PULSES
     // ------------------------------------------------------------------
-    // A) Blue DC Tubes: Roof 1 (5 Panels) & Roof 2 (4 Panels) -> Deye Inverter
-    const inverterInWorld = new THREE.Vector3(1.47, 1.38, -0.07);
-    const dcCurve1 = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(-0.3, 2.55, -0.55),
-      new THREE.Vector3(0.95, 2.25, -0.35),
-      new THREE.Vector3(1.47, 1.78, -0.15),
-      inverterInWorld.clone(),
-    ]);
-    const dcCurve2 = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(0.25, 2.18, 0.85),
-      new THREE.Vector3(1.15, 1.92, 0.45),
-      inverterInWorld.clone(),
-    ]);
-
-    // B) Orange Home Load Tube: Deye Inverter -> House Interior Appliances
+    // Home Load Tube (CT Only): Deye Inverter -> House Interior Appliances
     const homeCurve = new THREE.CatmullRomCurve3([
       new THREE.Vector3(1.47, 1.1, -0.07),
       new THREE.Vector3(0.85, 0.88, -0.25),
@@ -871,7 +888,7 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       new THREE.Vector3(-1.45, 0.85, -0.85),
     ]);
 
-    // C) Green/Amber KSEB Tube: Deye Inverter -> KSEB Net Meter -> Utility Pole
+    // Green/Amber KSEB Tube: Deye Inverter -> KSEB Net Meter -> Utility Pole
     const ksebCurve = new THREE.CatmullRomCurve3([
       new THREE.Vector3(1.62, 1.18, 0.02),
       new THREE.Vector3(2.35, 1.12, 0.55),
@@ -880,11 +897,6 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       new THREE.Vector3(3.6, 3.8, 0.2),
     ]);
 
-    const tubeMatDc = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.42,
-    });
     const tubeMatHome = new THREE.MeshBasicMaterial({
       color: 0xfb923c,
       transparent: true,
@@ -896,14 +908,6 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       opacity: 0.42,
     });
 
-    const dcTube1Mesh = new THREE.Mesh(
-      new THREE.TubeGeometry(dcCurve1, 28, 0.036, 8, false),
-      tubeMatDc
-    );
-    const dcTube2Mesh = new THREE.Mesh(
-      new THREE.TubeGeometry(dcCurve2, 24, 0.034, 8, false),
-      tubeMatDc
-    );
     const homeTubeMesh = new THREE.Mesh(
       new THREE.TubeGeometry(homeCurve, 28, 0.036, 8, false),
       tubeMatHome
@@ -912,7 +916,7 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       new THREE.TubeGeometry(ksebCurve, 34, 0.04, 8, false),
       tubeMatKseb
     );
-    scene.add(dcTube1Mesh, dcTube2Mesh, homeTubeMesh, ksebTubeMesh);
+    scene.add(homeTubeMesh, ksebTubeMesh);
 
     const pulseGeo = new THREE.SphereGeometry(0.082, 12, 12);
     const makePulses = (count: number, color: number) => {
@@ -926,12 +930,11 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       return { items, mat };
     };
 
-    const dcPulses1 = makePulses(4, 0x38bdf8);
-    const dcPulses2 = makePulses(3, 0x60a5fa);
+    const dcPulses = makePulses(5, 0x38bdf8);
     const homePulses = makePulses(4, 0xfb923c);
     const ksebPulses = makePulses(4, 0x10b981);
 
-    // Yellow Sunbeam pulses (Sun -> Rooftop Array)
+    // Yellow Sunbeam pulses (Sun -> Single-Roof Columns)
     const beamMat = new THREE.MeshBasicMaterial({
       color: 0xfde047,
       transparent: true,
@@ -984,7 +987,10 @@ export function Solar3DScene(props: Solar3DSceneProps) {
         ? 1.05 - cloudFrac * 0.35
         : 0.45;
       sunHaloMat.opacity = s.isDaylight
-        ? Math.max(0.08, (0.32 - cloudFrac * 0.18) * (0.92 + 0.08 * Math.sin(elapsed * 2)))
+        ? Math.max(
+            0.08,
+            (0.32 - cloudFrac * 0.18) * (0.92 + 0.08 * Math.sin(elapsed * 2))
+          )
         : 0;
 
       cloudMat.opacity = s.isDaylight
@@ -1019,7 +1025,6 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       const acExporting = s.exportW > 15;
       const acImporting = ctEnabled && s.importW > 15 && !acExporting;
 
-      dcTube2Mesh.visible = hasActiveSideB;
       tubeMatDc.opacity = dcActive ? 0.56 : 0.15;
       tubeMatHome.opacity = loadActive ? 0.56 : 0.15;
       tubeMatKseb.color.setHex(acImporting ? 0xf59e0b : 0x10b981);
@@ -1028,32 +1033,24 @@ export function Solar3DScene(props: Solar3DSceneProps) {
         acExporting ? 0x10b981 : acImporting ? 0xf59e0b : 0x64748b
       );
 
-      // 1) Yellow Sunbeam Pulses (Sun -> Roof Panels)
+      // 1) Yellow Sunbeam Pulses (Sun -> Single Roof Columns)
       const beamActive = s.isDaylight && dcActive;
       const beamSpeed = 0.26 + Math.min(0.45, s.pvDcW / 5500);
       sunBeamPulses.forEach((m, idx) => {
         m.visible = beamActive;
         if (!beamActive) return;
         const t = (elapsed * beamSpeed + idx / sunBeamPulses.length) % 1;
-        const target =
-          !hasActiveSideB || idx % 2 === 0 ? targetRoofCenter1 : targetRoofCenter2;
+        const target = columnTargetsWorld[idx % columnTargetsWorld.length];
         m.position.lerpVectors(sunOrb.position, target, t);
       });
 
-      // 2) Blue DC Flow Pulses (Panels Side A + Side B -> Deye Inverter)
+      // 2) Blue DC Flow Pulses (Single Roof Array -> Deye Inverter)
       const dcSpeed = 0.4 + Math.min(0.65, s.pvDcW / 5500);
-      dcPulses1.items.forEach((m, idx) => {
+      dcPulses.items.forEach((m, idx) => {
         m.visible = dcActive;
         if (!dcActive) return;
-        const t = (elapsed * dcSpeed + idx / dcPulses1.items.length) % 1;
-        m.position.copy(dcCurve1.getPointAt(t));
-      });
-      dcPulses2.items.forEach((m, idx) => {
-        const showPulse = dcActive && hasActiveSideB;
-        m.visible = showPulse;
-        if (!showPulse) return;
-        const t = (elapsed * dcSpeed + idx / dcPulses2.items.length) % 1;
-        m.position.copy(dcCurve2.getPointAt(t));
+        const t = (elapsed * dcSpeed + idx / dcPulses.items.length) % 1;
+        m.position.copy(dcCurve.getPointAt(t));
       });
 
       // 3) Orange Home Load Flow Pulses (Strictly hidden unless External CT is installed)
@@ -1101,12 +1098,12 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       renderer.domElement.removeEventListener("webglcontextlost", handleContextLost);
       controls.dispose();
       pulseGeo.dispose();
-      dcPulses1.mat.dispose();
-      dcPulses2.mat.dispose();
+      dcPulses.mat.dispose();
       homePulses.mat.dispose();
       ksebPulses.mat.dispose();
       beamMat.dispose();
       sunArcMat.dispose();
+      tubeMatDc.dispose();
       disposeObjectSubtree(scene);
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
@@ -1133,15 +1130,13 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     props.sunsetMinute,
   ]);
 
-  // Dynamically update Side A & Side B (Rows × Cols, Facing, Tilt) roof arrays
-  const { rows: r1, cols: c1, facing: f1, tiltDeg: t1 } = props.array1;
-  const { rows: r2, cols: c2, facing: f2, tiltDeg: t2 } = props.array2;
+  // Dynamically update single-roof column-by-column grid, facing direction, and tilt
+  const layoutKey = `${props.panelLayout.columnsCount}:${props.panelLayout.rowsPerColumn.join(
+    ","
+  )}:${props.panelLayout.facing}:${props.panelLayout.tiltDeg}`;
   useEffect(() => {
-    dynamicHandlersRef.current.rebuildArrays?.(
-      { rows: r1, cols: c1, facing: f1, tiltDeg: t1 },
-      { rows: r2, cols: c2, facing: f2, tiltDeg: t2 }
-    );
-  }, [r1, c1, f1, t1, r2, c2, f2, t2]);
+    dynamicHandlersRef.current.rebuildSingleRoof?.(stateRef.current.panelLayout);
+  }, [layoutKey]);
 
   return (
     <div
