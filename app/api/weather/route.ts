@@ -16,6 +16,7 @@ import { getIstDayBounds, getIstParts, shiftIstDate } from "@/lib/time";
 const WEATHER_READING_SELECT = {
   timestamp: true,
   powerW: true,
+  dayEnergyKwh: true,
   gridVoltageV: true,
   exportPowerW: true,
   importPowerW: true,
@@ -53,6 +54,7 @@ async function buildWeatherDateResponse(
     todayVoltageReadings,
     todayVoltageLogs,
     spikes7d,
+    selectedDaySummary,
   ] = await Promise.all([
     prisma.weatherCache.findUnique({ where: { userId } }),
     prisma.dailySummary.findMany({
@@ -93,7 +95,12 @@ async function buildWeatherDateResponse(
     }),
     prisma.telemetryLog.findFirst({
       where: { userId },
-      select: { timestamp: true, generationPowerW: true, gridVoltageV: true },
+      select: {
+        timestamp: true,
+        generationPowerW: true,
+        gridVoltageV: true,
+        todayKwh: true,
+      },
       orderBy: [{ dateStr: "desc" }, { minuteKey: "desc" }],
     }),
     isToday || isFuture
@@ -118,6 +125,12 @@ async function buildWeatherDateResponse(
         peakVoltageV: { gte: config.voltageThreshold },
       },
     }),
+    isFuture
+      ? Promise.resolve(null)
+      : prisma.dailySummary.findUnique({
+          where: { userId_date: { userId, date: selectedDate } },
+          select: { generationKwh: true },
+        }),
   ]);
 
   const weatherStale = !forceRefresh && isWeatherCacheStale(weatherCacheRow, config);
@@ -207,11 +220,21 @@ async function buildWeatherDateResponse(
     efficiencyCalFactor: weather.efficiencyCalFactor,
   });
 
+  const maxReadingDayKwh =
+    readings.length > 0 ? Math.max(...readings.map((r) => r.dayEnergyKwh)) : 0;
+  const officialDayKwh = Math.max(
+    selectedDaySummary?.generationKwh ?? 0,
+    maxReadingDayKwh,
+    isToday ? latestTodayLog?.todayKwh ?? 0 : 0
+  );
+
   const mergedCurve = buildWeatherMergedCurve({
     readings,
     logs,
     selectedHourly: view.selectedHourly,
     isFuture: view.isFuture,
+    officialDayKwh: officialDayKwh > 0 ? officialDayKwh : undefined,
+    capacityKw: config.capacityKw,
   });
 
   const chartSeries = mergedCurve

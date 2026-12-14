@@ -128,12 +128,30 @@ export async function GET(request: NextRequest) {
     }
 
     const rawCycleGen = cycleDays.reduce((s, d) => s + d.generationKwh, 0);
-    const rawCycleExport = cycleDays.reduce((s, d) => s + d.exportKwh, 0);
-    const rawCycleImport = cycleDays.reduce((s, d) => s + d.importKwh, 0);
-    const avgDailyConsumption =
-      cycleDays.length > 0
-        ? cycleDays.reduce((s, d) => s + d.consumptionKwh, 0) / cycleDays.length
-        : 14.5;
+    const rawCycleExport = config.externalCtInstalled
+      ? cycleDays.reduce((s, d) => s + d.exportKwh, 0)
+      : 0;
+    const rawCycleImport = config.externalCtInstalled
+      ? cycleDays.reduce((s, d) => s + d.importKwh, 0)
+      : 0;
+
+    const avgDailyConsumption = calibration
+      ? Number(
+          (
+            Math.max(
+              0,
+              rawCycleGen + calibration.ksebImportKwh - calibration.ksebExportKwh
+            ) / Math.max(1, cycleWindow.daysElapsed)
+          ).toFixed(2)
+        )
+      : config.externalCtInstalled && cycleDays.some((d) => d.consumptionKwh > 0)
+      ? Number(
+          (
+            cycleDays.reduce((s, d) => s + d.consumptionKwh, 0) /
+            Math.max(1, cycleDays.length)
+          ).toFixed(2)
+        )
+      : null;
 
     let forecastRemainingGen = 0;
     if (cycleWindow.isCurrentCycle && weather) {
@@ -151,20 +169,26 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    const effectiveUnitValue =
-      config.importTariffInr * 0.4 + config.exportTariffInr * 0.6;
     const lifetimeAnchorKwh = Math.max(
       config.lifetimeTotalKwh,
       latestReading?.totalEnergyKwh ?? 0,
       allLifetimeYearlyAgg._sum.generationKwh ?? 0,
       allLifetimeDailyAgg._sum.generationKwh ?? 0
     );
+    const loggedSavingsInr = Math.max(
+      allLifetimeYearlyAgg._sum.savingsInr ?? 0,
+      allLifetimeDailyAgg._sum.savingsInr ?? 0
+    );
+    const loggedGenKwh = Math.max(
+      allLifetimeYearlyAgg._sum.generationKwh ?? 0,
+      allLifetimeDailyAgg._sum.generationKwh ?? 0
+    );
+    const measuredUnitValue =
+      loggedSavingsInr > 0 && loggedGenKwh > 0
+        ? loggedSavingsInr / loggedGenKwh
+        : config.importTariffInr;
     const totalSavedInr = Math.round(
-      Math.max(
-        allLifetimeYearlyAgg._sum.savingsInr ?? 0,
-        allLifetimeDailyAgg._sum.savingsInr ?? 0,
-        lifetimeAnchorKwh * effectiveUnitValue
-      )
+      Math.max(loggedSavingsInr, lifetimeAnchorKwh * measuredUnitValue)
     );
 
     const billing = calculateKsebBillingAndRoi({
@@ -184,6 +208,8 @@ export async function GET(request: NextRequest) {
       lifetimeSavingsInr: totalSavedInr,
       forecastRemainingGenerationKwh: forecastRemainingGen,
       avgDailyConsumptionKwh: avgDailyConsumption,
+      hasCalibration: Boolean(calibration),
+      hasExternalCt: config.externalCtInstalled,
       billingResetDay: config.billingResetDay,
       cycleWindow,
       calibrationNote: calibration?.note ?? null,

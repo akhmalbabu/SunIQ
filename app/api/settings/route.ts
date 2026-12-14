@@ -59,6 +59,7 @@ export async function GET(request: NextRequest) {
         voltageNominal: config.voltageNominal,
         voltageWarning: config.voltageWarning,
         voltageThreshold: config.voltageThreshold,
+        externalCtInstalled: Boolean(config.externalCtInstalled),
         invertCtDirection: Boolean(config.invertCtDirection),
         billingResetDay: config.billingResetDay,
         importTariffInr: config.importTariffInr,
@@ -170,13 +171,18 @@ async function handleSaveSettings(request: NextRequest) {
         data.deyeAppSecret = trimmedSecret;
       }
     }
+    if (typeof body.externalCtInstalled === "boolean") {
+      data.externalCtInstalled = body.externalCtInstalled;
+    }
     if (typeof body.invertCtDirection === "boolean") {
       data.invertCtDirection = body.invertCtDirection;
     }
 
     const ctChanged =
-      data.invertCtDirection !== undefined &&
-      data.invertCtDirection !== auth.config.invertCtDirection;
+      (data.externalCtInstalled !== undefined &&
+        data.externalCtInstalled !== auth.config.externalCtInstalled) ||
+      (data.invertCtDirection !== undefined &&
+        data.invertCtDirection !== auth.config.invertCtDirection);
 
     const updated = await prisma.plantConfig.update({
       where: { userId: auth.user.id },

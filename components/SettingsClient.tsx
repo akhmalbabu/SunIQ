@@ -50,6 +50,7 @@ interface SettingsPayload {
   voltageNominal: number;
   voltageWarning: number;
   voltageThreshold: number;
+  externalCtInstalled?: boolean;
   invertCtDirection?: boolean;
   billingResetDay: number;
   importTariffInr: number;
@@ -162,6 +163,9 @@ export default function SettingsPage() {
   const [voltageThreshold, setVoltageThreshold] = useState(
     cached ? String(cached.voltageThreshold) : "264"
   );
+  const [externalCtInstalled, setExternalCtInstalled] = useState<boolean>(
+    Boolean(cached?.externalCtInstalled)
+  );
   const [invertCtDirection, setInvertCtDirection] = useState<boolean>(
     Boolean(cached?.invertCtDirection)
   );
@@ -242,6 +246,7 @@ export default function SettingsPage() {
           setRoofPreset(detectRoofPreset(s.panelTilt, s.panelAzimuth));
           setVoltageWarning(String(s.voltageWarning));
           setVoltageThreshold(String(s.voltageThreshold));
+          setExternalCtInstalled(Boolean(s.externalCtInstalled));
           setInvertCtDirection(Boolean(s.invertCtDirection));
           setBillingResetDay(String(s.billingResetDay));
           setImportTariffInr(String(s.importTariffInr));
@@ -412,6 +417,7 @@ export default function SettingsPage() {
           panelAzimuth: Number(panelAzimuth),
           voltageWarning: Number(voltageWarning),
           voltageThreshold: Number(voltageThreshold),
+          externalCtInstalled,
           invertCtDirection,
           billingResetDay: Number(billingResetDay),
           importTariffInr: Number(importTariffInr),
@@ -787,17 +793,44 @@ export default function SettingsPage() {
             </div>
           </div>
 
-          <label className="flex items-center justify-between gap-3 rounded-xl liquid-subcard px-3 py-2.5 cursor-pointer select-none">
-            <span className="text-xs font-medium text-slate-700 dark:text-zinc-200">
-              Invert CT / Grid Direction
-            </span>
-            <input
-              type="checkbox"
-              checked={invertCtDirection}
-              onChange={(e) => setInvertCtDirection(e.target.checked)}
-              className="h-4 w-4 rounded accent-emerald-600 cursor-pointer shrink-0"
-            />
-          </label>
+          <div className="space-y-2">
+            <label className="flex items-center justify-between gap-3 rounded-xl liquid-subcard px-3 py-2.5 cursor-pointer select-none">
+              <div className="min-w-0">
+                <span className="block text-xs font-medium text-slate-700 dark:text-zinc-200">
+                  External CT Sensor Installed
+                </span>
+                <span className="block text-[10px] text-slate-500 dark:text-zinc-400">
+                  Off: Pure Solar DC &amp; Inverter AC telemetry (never guesses Home Load)
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={externalCtInstalled}
+                onChange={(e) => {
+                  dirtyRef.current = true;
+                  setExternalCtInstalled(e.target.checked);
+                }}
+                className="h-4 w-4 rounded accent-emerald-600 cursor-pointer shrink-0"
+              />
+            </label>
+
+            {externalCtInstalled && (
+              <label className="flex items-center justify-between gap-3 rounded-xl liquid-subcard px-3 py-2.5 cursor-pointer select-none">
+                <span className="text-xs font-medium text-slate-700 dark:text-zinc-200">
+                  Invert CT / Grid Direction
+                </span>
+                <input
+                  type="checkbox"
+                  checked={invertCtDirection}
+                  onChange={(e) => {
+                    dirtyRef.current = true;
+                    setInvertCtDirection(e.target.checked);
+                  }}
+                  className="h-4 w-4 rounded accent-emerald-600 cursor-pointer shrink-0"
+                />
+              </label>
+            )}
+          </div>
         </section>
 
         <section className="rounded-2xl liquid-card p-3.5 sm:p-5 space-y-3.5">

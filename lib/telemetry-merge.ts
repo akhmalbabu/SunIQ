@@ -69,6 +69,58 @@ export function mergeActualMinuteMap(
 }
 
 /**
+ * Calibrates the merged intraday power curve (W) against Deye's official hardware
+ * daily generation counter (`officialDayKwh`) via trapezoidal integration so the
+ * integrated curve area matches the inverter accumulator cleanly.
+ */
+export function calibrateIntradayActualMap(
+  actualMap: Map<string, MergedMinuteTelemetry>,
+  officialDayKwh?: number | null,
+  capacityKw?: number | null
+): Map<string, MergedMinuteTelemetry> {
+  const targetKwh = Number(officialDayKwh ?? 0);
+  if (!Number.isFinite(targetKwh) || targetKwh <= 0.05 || actualMap.size < 2) {
+    return actualMap;
+  }
+
+  const sorted = Array.from(actualMap.values()).sort(
+    (a, b) => a.minuteOfDay - b.minuteOfDay
+  );
+
+  let integratedKwh = 0;
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1];
+    const curr = sorted[i];
+    const dtMin = curr.minuteOfDay - prev.minuteOfDay;
+    if (dtMin <= 0 || dtMin > 90) continue;
+    const avgKw = (prev.actualPowerW + curr.actualPowerW) / 2000;
+    integratedKwh += avgKw * (dtMin / 60);
+  }
+
+  if (integratedKwh <= 0.05) {
+    return actualMap;
+  }
+
+  const rawScale = targetKwh / integratedKwh;
+  const scale = Math.min(1.35, Math.max(0.7, rawScale));
+  if (Math.abs(scale - 1) < 0.015) {
+    return actualMap;
+  }
+
+  const maxPlausibleW =
+    capacityKw && capacityKw > 0 ? Math.round(capacityKw * 1080) : 15000;
+
+  const calibrated = new Map<string, MergedMinuteTelemetry>();
+  for (const [k, pt] of actualMap) {
+    calibrated.set(k, {
+      ...pt,
+      actualPowerW: Math.min(maxPlausibleW, Math.round(pt.actualPowerW * scale)),
+    });
+  }
+  return calibrated;
+}
+
+/**
  * Collects sorted minute-of-day timeline keys combining recorded telemetry minutes
  * with forecast skeleton intervals, without injecting fake null breaks between close samples.
  */
@@ -127,8 +179,14 @@ export function buildCombinedIntradaySeries(params: {
   hourlyForSelected: HourlySolarWeather[];
   synthesizeFallbackW: (hour24: number, minute: number) => number;
   voltageThresholdV: number;
+  officialDayKwh?: number | null;
+  capacityKw?: number | null;
 }) {
-  const actualMap = mergeActualMinuteMap(params.readings, params.logs);
+  const actualMap = calibrateIntradayActualMap(
+    mergeActualMinuteMap(params.readings, params.logs),
+    params.officialDayKwh,
+    params.capacityKw
+  );
   const timeline = buildUnifiedTimelineMinutes(actualMap, 360, 1140, 15);
 
   return timeline.map((m) => {
@@ -174,6 +232,8 @@ export function buildWeatherMergedCurve(params: {
   >[];
   selectedHourly: HourlySolarWeather[];
   isFuture: boolean;
+  officialDayKwh?: number | null;
+  capacityKw?: number | null;
 }): WeatherCurvePoint[] {
   const dayHours = params.selectedHourly.filter((h) => h.hour >= 5 && h.hour <= 20);
 
@@ -190,7 +250,11 @@ export function buildWeatherMergedCurve(params: {
     }));
   }
 
-  const actualMap = mergeActualMinuteMap(params.readings, params.logs);
+  const actualMap = calibrateIntradayActualMap(
+    mergeActualMinuteMap(params.readings, params.logs),
+    params.officialDayKwh,
+    params.capacityKw
+  );
   const timeline = buildUnifiedTimelineMinutes(actualMap, 300, 1200, 60);
 
   return timeline.map((m) => {

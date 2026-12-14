@@ -38,8 +38,11 @@ import { shiftIstDate } from "@/lib/time";
 
 interface DashboardSnapshot {
   powerFlow: {
+    externalCtInstalled?: boolean;
     generationPowerW: number;
-    consumptionPowerW: number;
+    dcInputW?: number;
+    efficiencyPct?: number;
+    consumptionPowerW: number | null;
     exportPowerW: number;
     importPowerW: number;
     lastUpdated12h: string;
@@ -65,6 +68,7 @@ interface DashboardSnapshot {
     efficiencyCalFactor: number;
     voltageWarning: number;
     voltageThreshold: number;
+    externalCtInstalled?: boolean;
     stationId: string | null;
     inverterSn: string | null;
     loggerSn: string | null;
@@ -74,7 +78,11 @@ interface DashboardSnapshot {
   };
   overview: {
     row1: {
+      externalCtInstalled?: boolean;
       livePowerW: number;
+      dcInputW?: number;
+      efficiencyPct?: number;
+      homeLoadW?: number | null;
       liveStatus: string;
       hasLiveReading?: boolean;
       isGenerating: boolean;
@@ -249,7 +257,11 @@ export default function OverviewClient() {
   const row1 = liveOverlay
     ? {
         ...overview.row1,
+        externalCtInstalled: liveOverlay.metrics.externalCtInstalled,
         livePowerW: liveOverlay.metrics.generationPowerW,
+        dcInputW: liveOverlay.metrics.dcInputW,
+        efficiencyPct: liveOverlay.metrics.efficiencyPct,
+        homeLoadW: liveOverlay.metrics.consumptionPowerW,
         liveStatus: liveOverlay.metrics.liveStatus,
         hasLiveReading: true,
         isGenerating: liveOverlay.metrics.isGenerating,
@@ -332,6 +344,11 @@ export default function OverviewClient() {
   const hasReadings =
     row1.hasLiveReading !== false &&
     (row2.gridVoltageV > 0 || row1.livePowerW > 0 || row1.dayEnergyKwh > 0);
+  const liveDcInputW =
+    row1.dcInputW !== undefined
+      ? row1.dcInputW
+      : Math.round(row2.dcVoltageV * row2.dcCurrentA);
+  const liveEffPct = row1.efficiencyPct ?? technicalDetails.efficiencyPct ?? 0;
 
   const voltTone =
     row2.voltageStatus.level === "overvoltage"
@@ -375,7 +392,14 @@ export default function OverviewClient() {
 
       {/* 1. Animated Live Power Flow */}
       <PowerFlowCard
+        externalCtInstalled={Boolean(
+          effectivePowerFlow.externalCtInstalled ??
+            row1.externalCtInstalled ??
+            config.externalCtInstalled
+        )}
         generationPowerW={effectivePowerFlow.generationPowerW}
+        dcInputW={effectivePowerFlow.dcInputW ?? liveDcInputW}
+        efficiencyPct={effectivePowerFlow.efficiencyPct ?? liveEffPct}
         consumptionPowerW={effectivePowerFlow.consumptionPowerW}
         exportPowerW={effectivePowerFlow.exportPowerW}
         importPowerW={effectivePowerFlow.importPowerW}
@@ -413,9 +437,9 @@ export default function OverviewClient() {
       {/* Responsive 2-Column Mobile & 3-Column Desktop Grid */}
       <section aria-label="Solar Overview Metrics and Chart">
         <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4 items-stretch">
-          {/* 1: Live Solar Output */}
+          {/* 1: Inverter AC Output */}
           <MetricCard
-            label="Live Solar"
+            label="Inverter AC"
             value={hasReadings ? formatLivePower(row1.livePowerW) : "--"}
             badgeText={row1.isGenerating ? "LIVE" : row1.liveStatus}
             badgeTone={row1.isGenerating ? "emerald" : "neutral"}
@@ -424,7 +448,11 @@ export default function OverviewClient() {
                 ? "text-emerald-600 dark:text-emerald-400"
                 : "text-slate-900 dark:text-zinc-50"
             }
-            statusLine={`Peak ${row1.todayPeakPowerW.toLocaleString("en-IN")}W`}
+            statusLine={
+              liveEffPct > 0
+                ? `${liveEffPct.toFixed(1)}% Eff · Peak ${row1.todayPeakPowerW.toLocaleString("en-IN")}W`
+                : `Peak ${row1.todayPeakPowerW.toLocaleString("en-IN")}W`
+            }
             icon={<Zap className="h-3.5 w-3.5 text-emerald-600" />}
             className="lg:order-1"
           />
@@ -479,22 +507,22 @@ export default function OverviewClient() {
             className="lg:order-4"
           />
 
-          {/* 5: Solar DC V & A */}
+          {/* 5: Solar DC Input (PV1 + PV2) */}
           <MetricCard
-            label="Solar DC"
-            value={
+            label="Solar DC Input"
+            value={hasReadings ? formatLivePower(liveDcInputW) : "--"}
+            badgeText="LIVE"
+            badgeTone={liveDcInputW > 20 || row2.dcVoltageV > 10 ? "emerald" : "neutral"}
+            statusLine={
               hasReadings
                 ? `${row2.dcVoltageV.toFixed(1)}V · ${row2.dcCurrentA.toFixed(1)}A`
-                : "--"
+                : `Peak ${row2.todayPeakDcV.toFixed(0)}V`
             }
-            badgeText="LIVE"
-            badgeTone={row2.dcVoltageV > 10 ? "emerald" : "neutral"}
-            statusLine={`Peak ${row2.todayPeakDcV.toFixed(0)}V`}
             icon={<Zap className="h-3.5 w-3.5 text-amber-500" />}
             className="lg:order-5"
           />
 
-          {/* 6: Solar AC V & A */}
+          {/* 6: Solar AC Output V, A & Efficiency */}
           <MetricCard
             label="Solar AC"
             value={
@@ -502,7 +530,7 @@ export default function OverviewClient() {
                 ? `${row2.acVoltageV.toFixed(1)}V · ${row2.acCurrentA.toFixed(1)}A`
                 : "--"
             }
-            badgeText="LIVE"
+            badgeText={liveEffPct > 0 ? `${liveEffPct.toFixed(1)}% Eff` : "LIVE"}
             badgeTone={row2.acCurrentA > 0.1 ? "emerald" : "neutral"}
             statusLine={`Peak ${row2.todayPeakAcA.toFixed(1)}A`}
             icon={<Activity className="h-3.5 w-3.5 text-slate-500" />}

@@ -2,7 +2,10 @@ import type { PlantConfig } from "@prisma/client";
 import { prisma } from "./prisma";
 import { recoverPastDateTelemetryAndAlerts } from "./deye-service";
 import { classifyVoltage } from "./error-translator";
-import { sanitizeStoredPowerBalance } from "./power-balance";
+import {
+  computeDcToAcEfficiencyPct,
+  resolveStoredHomeLoadW,
+} from "./power-balance";
 import {
   getWeatherAndSolarForecast,
   isWeatherCacheStale,
@@ -323,6 +326,25 @@ export async function getCompleteDashboardSnapshot(options: {
     : 0;
   const liveAcCurrentA = Number((latestReading?.acCurrentA ?? liveGridCurrentA).toFixed(2));
 
+  const pv1V = latestReading?.pv1VoltageV ?? 0;
+  const pv1A = latestReading?.pv1CurrentA ?? 0;
+  const pv2V = latestReading?.pv2VoltageV ?? 0;
+  const pv2A = latestReading?.pv2CurrentA ?? 0;
+  const pvStringPowerW = pv1V * pv1A + pv2V * pv2A;
+  const liveDcInputW = hasLiveReading
+    ? Math.max(
+        0,
+        Math.round(
+          pvStringPowerW > 5 &&
+            (!useFreshLog ||
+              Math.abs(latestTodayLog!.generationPowerW - (latestReading?.powerW ?? 0)) <= 60)
+            ? pvStringPowerW
+            : liveDcVoltageV * liveDcCurrentA
+        )
+      )
+    : 0;
+  const liveEfficiencyPct = computeDcToAcEfficiencyPct(livePowerW, liveDcInputW);
+
   const todayPeakDcV = Math.max(
     ...todayReadings.map((r) => r.dcVoltageV),
     ...todayLogs.map((l) => l.dcVoltageV),
@@ -432,9 +454,8 @@ export async function getCompleteDashboardSnapshot(options: {
   }
 
   // Money Saved Summary (Selected Day, Selected Month, Selected Year, All-Time Total anchored by lifetimeTotalKwh)
-  const effectiveUnitValue = config.importTariffInr * 0.4 + config.exportTariffInr * 0.6;
   const todaySavedInr = Math.round(
-    selectedDaySummary?.savingsInr ?? dayEnergyKwh * effectiveUnitValue
+    selectedDaySummary?.savingsInr ?? dayEnergyKwh * config.importTariffInr
   );
   const dailyMonthSaved = monthSummaries.reduce((s, d) => s + d.savingsInr, 0);
   const thisMonthSavedInr = Math.round(
@@ -451,11 +472,22 @@ export async function getCompleteDashboardSnapshot(options: {
     allLifetimeYearlyAgg._sum.generationKwh ?? 0,
     allLifetimeDailyAgg._sum.generationKwh ?? 0
   );
+  const loggedSavingsInr = Math.max(
+    allLifetimeYearlyAgg._sum.savingsInr ?? 0,
+    allLifetimeDailyAgg._sum.savingsInr ?? 0
+  );
+  const loggedGenKwh = Math.max(
+    allLifetimeYearlyAgg._sum.generationKwh ?? 0,
+    allLifetimeDailyAgg._sum.generationKwh ?? 0
+  );
+  const measuredUnitValue =
+    loggedSavingsInr > 0 && loggedGenKwh > 0
+      ? loggedSavingsInr / loggedGenKwh
+      : config.importTariffInr;
   const totalSavedInr = Math.round(
     Math.max(
-      allLifetimeYearlyAgg._sum.savingsInr ?? 0,
-      allLifetimeDailyAgg._sum.savingsInr ?? 0,
-      lifetimeAnchorKwh * effectiveUnitValue,
+      loggedSavingsInr,
+      lifetimeAnchorKwh * measuredUnitValue,
       thisYearSavedInr
     )
   );
@@ -469,16 +501,35 @@ export async function getCompleteDashboardSnapshot(options: {
     synthesizeFallbackW: (h, min) =>
       synthesizePredictedWattsForMinute(selectedDayPredictedKwh, h, min),
     voltageThresholdV: config.voltageThreshold,
+    officialDayKwh: dayEnergyKwh > 0 ? dayEnergyKwh : undefined,
+    capacityKw: config.capacityKw,
   });
 
   // KSEB 3rd-of-month billing + ROI (always current cycle & lifetime)
   const rawCycleGen = cycleSummaries.reduce((s, d) => s + d.generationKwh, 0);
-  const rawCycleExport = cycleSummaries.reduce((s, d) => s + d.exportKwh, 0);
-  const rawCycleImport = cycleSummaries.reduce((s, d) => s + d.importKwh, 0);
-  const avgDailyConsumption =
-    cycleSummaries.length > 0
-      ? cycleSummaries.reduce((s, d) => s + d.consumptionKwh, 0) / cycleSummaries.length
-      : 14.5;
+  const rawCycleExport = config.externalCtInstalled
+    ? cycleSummaries.reduce((s, d) => s + d.exportKwh, 0)
+    : 0;
+  const rawCycleImport = config.externalCtInstalled
+    ? cycleSummaries.reduce((s, d) => s + d.importKwh, 0)
+    : 0;
+  const avgDailyConsumption = calibration
+    ? Number(
+        (
+          Math.max(
+            0,
+            rawCycleGen + calibration.ksebImportKwh - calibration.ksebExportKwh
+          ) / Math.max(1, cycleWindow.daysElapsed)
+        ).toFixed(2)
+      )
+    : config.externalCtInstalled && cycleSummaries.some((d) => d.consumptionKwh > 0)
+    ? Number(
+        (
+          cycleSummaries.reduce((s, d) => s + d.consumptionKwh, 0) /
+          Math.max(1, cycleSummaries.length)
+        ).toFixed(2)
+      )
+    : null;
 
   let forecastRemainingGen = 0;
   for (let offset = 1; offset <= cycleWindow.daysRemaining; offset++) {
@@ -501,6 +552,8 @@ export async function getCompleteDashboardSnapshot(options: {
     lifetimeSavingsInr: totalSavedInr,
     forecastRemainingGenerationKwh: forecastRemainingGen,
     avgDailyConsumptionKwh: avgDailyConsumption,
+    hasCalibration: Boolean(calibration),
+    hasExternalCt: config.externalCtInstalled,
     billingResetDay: config.billingResetDay,
     calibrationNote: calibration?.note ?? null,
     calibratedAt: calibration?.calibratedAt ?? null,
@@ -607,12 +660,22 @@ export async function getCompleteDashboardSnapshot(options: {
       useFreshLog ? latestTodayLog!.consumptionPowerW : latestReading?.consumptionPowerW ?? 0
     )
   );
-  const liveConsumptionPowerW = sanitizeStoredPowerBalance({
+  const liveConsumptionPowerW = resolveStoredHomeLoadW({
     generationPowerW: livePowerW,
     exportPowerW: liveExportPowerW,
     importPowerW: liveImportPowerW,
     consumptionPowerW: rawConsumptionW,
+    externalCtInstalled: config.externalCtInstalled,
   });
+
+  const resolvedGridPowerW = config.externalCtInstalled
+    ? liveExportPowerW
+    : livePowerW > 0
+    ? liveExportPowerW > 0
+      ? liveExportPowerW
+      : Math.round(livePowerW)
+    : 0;
+  const resolvedImportPowerW = config.externalCtInstalled ? liveImportPowerW : 0;
 
   const co2AvoidedKg = Number((lifetimeAnchorKwh * 0.82).toFixed(1));
   const treesPlanted = Math.round((lifetimeAnchorKwh * 0.82) / 21.77);
@@ -628,10 +691,13 @@ export async function getCompleteDashboardSnapshot(options: {
 
   return {
     powerFlow: {
+      externalCtInstalled: config.externalCtInstalled,
       generationPowerW: Math.round(livePowerW),
+      dcInputW: liveDcInputW,
+      efficiencyPct: liveEfficiencyPct,
       consumptionPowerW: liveConsumptionPowerW,
-      exportPowerW: liveExportPowerW,
-      importPowerW: liveImportPowerW,
+      exportPowerW: resolvedGridPowerW,
+      importPowerW: resolvedImportPowerW,
       lastUpdated12h: liveTimestamp ? formatIstTime12h(liveTimestamp) : "--:--",
     },
     environmental: {
@@ -660,6 +726,7 @@ export async function getCompleteDashboardSnapshot(options: {
       voltageNominal: config.voltageNominal,
       voltageWarning: config.voltageWarning,
       voltageThreshold: config.voltageThreshold,
+      externalCtInstalled: config.externalCtInstalled,
       invertCtDirection: config.invertCtDirection,
       billingResetDay: config.billingResetDay,
       importTariffInr: config.importTariffInr,
@@ -680,7 +747,11 @@ export async function getCompleteDashboardSnapshot(options: {
     unreadAlertCount,
     overview: {
       row1: {
+        externalCtInstalled: config.externalCtInstalled,
         livePowerW,
+        dcInputW: liveDcInputW,
+        efficiencyPct: liveEfficiencyPct,
+        homeLoadW: liveConsumptionPowerW,
         liveStatus: isGenerating
           ? "Generating"
           : hasLiveReading
@@ -733,7 +804,7 @@ export async function getCompleteDashboardSnapshot(options: {
         pv1CurrentA: latestReading?.pv1CurrentA ?? 0,
         pv2VoltageV: latestReading?.pv2VoltageV ?? 0,
         pv2CurrentA: latestReading?.pv2CurrentA ?? 0,
-        efficiencyPct: latestReading?.efficiencyPct ?? 0,
+        efficiencyPct: liveEfficiencyPct,
         inverterTempC: latestReading?.inverterTempC ?? 28,
         gridFrequencyHz: latestReading?.gridFrequencyHz ?? 50.0,
         loggerSignalPct: latestReading?.loggerSignalPct ?? 94,

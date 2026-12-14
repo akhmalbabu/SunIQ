@@ -1,11 +1,17 @@
 "use client";
 
 import { LiveStatusBadge, useLiveTelemetry } from "./LiveTelemetryProvider";
-import { sanitizeStoredPowerBalance } from "@/lib/power-balance";
+import {
+  computeDcToAcEfficiencyPct,
+  resolveStoredHomeLoadW,
+} from "@/lib/power-balance";
 
 interface PowerFlowCardProps {
+  externalCtInstalled?: boolean;
   generationPowerW: number;
-  consumptionPowerW: number;
+  dcInputW?: number;
+  efficiencyPct?: number;
+  consumptionPowerW: number | null;
   exportPowerW: number;
   importPowerW: number;
   lastUpdated12h?: string;
@@ -21,7 +27,10 @@ function formatWatts(w: number): string {
 }
 
 export function PowerFlowCard({
+  externalCtInstalled = false,
   generationPowerW,
+  dcInputW = 0,
+  efficiencyPct,
   consumptionPowerW,
   exportPowerW,
   importPowerW,
@@ -29,27 +38,62 @@ export function PowerFlowCard({
   deyeConnected = true,
 }: PowerFlowCardProps) {
   const { justUpdated } = useLiveTelemetry();
-  const balancedConsumptionW = sanitizeStoredPowerBalance({
-    generationPowerW,
+  const hasExternalCt = Boolean(externalCtInstalled);
+  const safeAcOutW = Math.max(0, Math.round(generationPowerW || 0));
+  const safeDcInW = Math.max(0, Math.round(dcInputW || 0));
+  const resolvedEffPct =
+    efficiencyPct !== undefined && efficiencyPct > 0
+      ? efficiencyPct
+      : computeDcToAcEfficiencyPct(safeAcOutW, safeDcInW);
+
+  const balancedConsumptionW = resolveStoredHomeLoadW({
+    generationPowerW: safeAcOutW,
     exportPowerW,
     importPowerW,
-    consumptionPowerW,
+    consumptionPowerW: consumptionPowerW ?? 0,
+    externalCtInstalled: hasExternalCt,
   });
 
-  const isGenerating = generationPowerW > 0;
-  const isExporting = exportPowerW > 0;
-  const isImporting = importPowerW > 0 && !isExporting;
-  const solarToHomeActive = isGenerating && balancedConsumptionW > 0;
+  const isGenerating = safeAcOutW > 0;
+  const activeGridOutW = hasExternalCt
+    ? Math.max(0, Math.round(exportPowerW))
+    : isGenerating
+    ? exportPowerW > 0
+      ? Math.round(exportPowerW)
+      : safeAcOutW
+    : 0;
+  const isExporting = activeGridOutW > 0;
+  const isImporting = hasExternalCt && importPowerW > 0 && !isExporting;
+  const solarToCenterActive = hasExternalCt
+    ? isGenerating && (balancedConsumptionW ?? 0) > 0
+    : safeDcInW > 0 || isGenerating;
 
-  const gridStateLabel = isExporting
+  const gridStateLabel = !hasExternalCt
+    ? isGenerating
+      ? "Main DB / KSEB"
+      : "KSEB Grid (Idle)"
+    : isExporting
     ? "Exporting to KSEB"
     : isImporting
     ? "Importing from KSEB"
     : "KSEB Grid (Idle)";
 
-  const statusPill = isExporting
+  const statusPill = !hasExternalCt
+    ? isGenerating
+      ? {
+          text:
+            resolvedEffPct > 0
+              ? `${resolvedEffPct.toFixed(1)}% DC→AC Eff`
+              : `AC Output ${formatWatts(safeAcOutW)}`,
+          cls: "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300",
+        }
+      : {
+          text: "Idle (0 W)",
+          cls: "border-slate-200 bg-slate-100 text-slate-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300",
+        }
+    : isExporting
     ? {
-        text: `Exporting ${formatWatts(exportPowerW)}`,
+        text: `Exporting ${formatWatts(activeGridOutW)}`,
         cls: "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300",
       }
     : isImporting
@@ -138,19 +182,20 @@ export function PowerFlowCard({
             <path id="pf-path-solar-home" d="M 96 76 Q 130 130 176 138" />
             <path id="pf-path-solar-grid" d="M 110 46 Q 210 20 310 46" />
             <path id="pf-path-grid-home" d="M 324 76 Q 290 130 244 138" />
+            <path id="pf-path-inverter-grid" d="M 244 138 Q 290 130 324 76" />
           </defs>
 
-          {/* 1. Path: Solar -> Home */}
+          {/* 1. Path: Solar -> Center Node (Inverter AC or Home Load) */}
           <use
             href="#pf-path-solar-home"
             fill="none"
-            stroke={solarToHomeActive ? "#10B981" : "rgba(148,163,184,0.38)"}
-            strokeWidth={solarToHomeActive ? 2.5 : 1.75}
-            strokeDasharray={solarToHomeActive ? undefined : "5 5"}
+            stroke={solarToCenterActive ? "#10B981" : "rgba(148,163,184,0.38)"}
+            strokeWidth={solarToCenterActive ? 2.5 : 1.75}
+            strokeDasharray={solarToCenterActive ? undefined : "5 5"}
             strokeLinecap="round"
-            opacity={solarToHomeActive ? 0.85 : 1}
+            opacity={solarToCenterActive ? 0.85 : 1}
           />
-          {solarToHomeActive && (
+          {solarToCenterActive && (
             <>
               <circle r="4" fill="#FBBF24" filter="url(#pf-glow-emerald)">
                 <animateMotion dur="1.7s" repeatCount="indefinite">
@@ -165,16 +210,16 @@ export function PowerFlowCard({
             </>
           )}
 
-          {/* 2. Path: Solar -> KSEB Grid (Exporting) */}
+          {/* 2. Path: Solar -> KSEB Grid (CT Mode Direct Export) */}
           <use
             href="#pf-path-solar-grid"
             fill="none"
-            stroke={isExporting ? "#059669" : "rgba(148,163,184,0.38)"}
-            strokeWidth={isExporting ? 2.6 : 1.75}
-            strokeDasharray={isExporting ? undefined : "5 5"}
+            stroke={hasExternalCt && isExporting ? "#059669" : "rgba(148,163,184,0.38)"}
+            strokeWidth={hasExternalCt && isExporting ? 2.6 : 1.75}
+            strokeDasharray={hasExternalCt && isExporting ? undefined : "5 5"}
             strokeLinecap="round"
           />
-          {isExporting && (
+          {hasExternalCt && isExporting && (
             <>
               <circle r="4.2" fill="#10B981" filter="url(#pf-glow-emerald)">
                 <animateMotion dur="1.6s" repeatCount="indefinite">
@@ -189,15 +234,41 @@ export function PowerFlowCard({
             </>
           )}
 
-          {/* 3. Path: KSEB Grid -> Home (Importing) */}
+          {/* 3. Path: Inverter <-> Main DB / KSEB Grid */}
           <use
-            href="#pf-path-grid-home"
+            href={hasExternalCt ? "#pf-path-grid-home" : "#pf-path-inverter-grid"}
             fill="none"
-            stroke={isImporting ? "#F59E0B" : "rgba(148,163,184,0.38)"}
-            strokeWidth={isImporting ? 2.5 : 1.75}
-            strokeDasharray={isImporting ? undefined : "5 5"}
+            stroke={
+              isImporting
+                ? "#F59E0B"
+                : !hasExternalCt && isGenerating
+                ? "#059669"
+                : "rgba(148,163,184,0.38)"
+            }
+            strokeWidth={
+              isImporting || (!hasExternalCt && isGenerating) ? 2.5 : 1.75
+            }
+            strokeDasharray={
+              isImporting || (!hasExternalCt && isGenerating)
+                ? undefined
+                : "5 5"
+            }
             strokeLinecap="round"
           />
+          {!hasExternalCt && isGenerating && (
+            <>
+              <circle r="4.2" fill="#10B981" filter="url(#pf-glow-emerald)">
+                <animateMotion dur="1.6s" repeatCount="indefinite">
+                  <mpath href="#pf-path-inverter-grid" />
+                </animateMotion>
+              </circle>
+              <circle r="3.6" fill="#34D399" filter="url(#pf-glow-emerald)">
+                <animateMotion dur="1.6s" begin="0.8s" repeatCount="indefinite">
+                  <mpath href="#pf-path-inverter-grid" />
+                </animateMotion>
+              </circle>
+            </>
+          )}
           {isImporting && (
             <>
               <circle r="4" fill="#F59E0B" filter="url(#pf-glow-amber)">
@@ -213,12 +284,16 @@ export function PowerFlowCard({
             </>
           )}
 
-          {/* NODE 1: SOLAR PANELS (Top-Left) */}
+          {/* NODE 1: SOLAR PANELS / SOLAR DC INPUT (Top-Left) */}
           <g transform="translate(76, 52)">
             <circle
               r="28"
               className="fill-white/75 dark:fill-white/[0.08]"
-              stroke={isGenerating ? "#059669" : "rgba(148,163,184,0.45)"}
+              stroke={
+                (hasExternalCt ? isGenerating : safeDcInW > 0 || isGenerating)
+                  ? "#059669"
+                  : "rgba(148,163,184,0.45)"
+              }
               strokeWidth="2"
             />
             {/* Solar panel + sun vector */}
@@ -239,22 +314,22 @@ export function PowerFlowCard({
               textAnchor="middle"
               className="fill-slate-500 dark:fill-zinc-400 text-[10px] font-medium"
             >
-              Solar Panels
+              {hasExternalCt ? "Solar Panels" : "Solar DC Input"}
             </text>
             <text
               y="58"
               textAnchor="middle"
               className={`text-[13px] font-bold tabular-nums transition-all duration-300 ${
-                isGenerating
+                (hasExternalCt ? isGenerating : safeDcInW > 0)
                   ? "fill-emerald-600 dark:fill-emerald-400"
                   : "fill-slate-800 dark:fill-zinc-100"
               }`}
             >
-              {formatWatts(generationPowerW)}
+              {formatWatts(hasExternalCt ? safeAcOutW : safeDcInW)}
             </text>
           </g>
 
-          {/* NODE 2: KSEB GRID (Top-Right) */}
+          {/* NODE 2: KSEB GRID / MAIN DB (Top-Right) */}
           <g transform="translate(344, 52)">
             <circle
               r="28"
@@ -306,47 +381,70 @@ export function PowerFlowCard({
               }`}
             >
               {isExporting
-                ? formatWatts(exportPowerW)
+                ? formatWatts(activeGridOutW)
                 : isImporting
                 ? formatWatts(importPowerW)
                 : "0 W"}
             </text>
           </g>
 
-          {/* NODE 3: HOME LOAD (Center-Bottom) */}
+          {/* NODE 3: INVERTER AC OUTPUT (Default) OR HOME LOAD (CT Installed) */}
           <g transform="translate(210, 134)">
             <circle
               r="28"
               className="fill-white/75 dark:fill-white/[0.08]"
-              stroke={balancedConsumptionW > 0 ? "#0EA5E9" : "rgba(148,163,184,0.45)"}
+              stroke={
+                hasExternalCt
+                  ? (balancedConsumptionW ?? 0) > 0
+                    ? "#0EA5E9"
+                    : "rgba(148,163,184,0.45)"
+                  : isGenerating
+                  ? "#10B981"
+                  : "rgba(148,163,184,0.45)"
+              }
               strokeWidth="2"
             />
-            {/* Home vector */}
-            <g
-              transform="translate(-11, -12)"
-              fill="none"
-              stroke="#0EA5E9"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M2 11 L11 3 L20 11" />
-              <path d="M5 9.5 V20 H17 V9.5" />
-              <path d="M9.5 20 V14.5 H12.5 V20" />
-            </g>
+            {hasExternalCt ? (
+              <g
+                transform="translate(-11, -12)"
+                fill="none"
+                stroke="#0EA5E9"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M2 11 L11 3 L20 11" />
+                <path d="M5 9.5 V20 H17 V9.5" />
+                <path d="M9.5 20 V14.5 H12.5 V20" />
+              </g>
+            ) : (
+              <g
+                transform="translate(-11, -12)"
+                fill="none"
+                stroke={isGenerating ? "#10B981" : "#64748B"}
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <rect x="3" y="3" width="16" height="16" rx="3" />
+                <path d="M12 6.5 L8.5 11.5 H12 L10 15.5 L14 10.5 H10.5 Z" />
+              </g>
+            )}
             <text
               y="41"
               textAnchor="middle"
               className="fill-slate-500 dark:fill-zinc-400 text-[10px] font-medium"
             >
-              Home Load
+              {hasExternalCt ? "Home Load" : "Inverter AC Output"}
             </text>
             <text
               y="54"
               textAnchor="middle"
               className="fill-slate-900 dark:fill-zinc-50 text-[13px] font-bold tabular-nums transition-all duration-300"
             >
-              {formatWatts(balancedConsumptionW)}
+              {hasExternalCt
+                ? formatWatts(balancedConsumptionW ?? 0)
+                : formatWatts(safeAcOutW)}
             </text>
           </g>
         </svg>

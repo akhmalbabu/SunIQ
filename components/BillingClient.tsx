@@ -49,6 +49,12 @@ interface BillingApiResponse {
     estimatedBillOrCreditInr: number;
     isCreditBalance: boolean;
     cycleMoneySavedInr: number;
+    isMeterCalibrated?: boolean;
+    directSelfConsumptionKwh?: number | null;
+    actualTotalHomeConsumptionKwh?: number | null;
+    dailyAvgHomeConsumptionKwh?: number | null;
+    calibrationNote?: string | null;
+    calibratedAtIso?: string | null;
     projectedEndNetBalanceKwh: number;
     projectedEndSurplusLabel: string;
     roi: {
@@ -338,14 +344,87 @@ export default function BillingAndRoiPage() {
 
         <MetricCard
           label={billing.isCurrentCycle ? "Cycle Forecast" : "Closing Net"}
-          value={`${projSign}${Math.abs(billing.projectedEndNetBalanceKwh).toFixed(1)} kWh`}
+          value={
+            billing.isCurrentCycle && !billing.isMeterCalibrated
+              ? "Needs Cal"
+              : `${projSign}${Math.abs(billing.projectedEndNetBalanceKwh).toFixed(1)} kWh`
+          }
           valueToneClass={
-            billing.projectedEndNetBalanceKwh >= 0
+            billing.isCurrentCycle && !billing.isMeterCalibrated
+              ? "text-slate-700 dark:text-zinc-300"
+              : billing.projectedEndNetBalanceKwh >= 0
               ? "text-emerald-600 dark:text-emerald-400"
               : "text-amber-600 dark:text-amber-400"
           }
-          statusLine={billing.projectedEndNetBalanceKwh >= 0 ? "Banked surplus" : "Net import"}
+          statusLine={
+            billing.isCurrentCycle && !billing.isMeterCalibrated
+              ? "Calibrate KSEB meter"
+              : billing.projectedEndNetBalanceKwh >= 0
+              ? "Banked surplus"
+              : "Net import"
+          }
           icon={<CalendarClock className="h-3.5 w-3.5 text-emerald-600" />}
+        />
+      </div>
+
+      {/* Exact Calibrated Energy Math (Zero Guessing) */}
+      <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4 items-stretch">
+        <MetricCard
+          label="Direct Self-Use"
+          value={
+            billing.isMeterCalibrated &&
+            billing.directSelfConsumptionKwh !== null &&
+            billing.directSelfConsumptionKwh !== undefined
+              ? `${billing.directSelfConsumptionKwh.toFixed(1)} kWh`
+              : "--"
+          }
+          badgeText={billing.isMeterCalibrated ? "Exact" : "Uncalibrated"}
+          badgeTone={billing.isMeterCalibrated ? "emerald" : "neutral"}
+          valueToneClass={
+            billing.isMeterCalibrated
+              ? "text-emerald-600 dark:text-emerald-400"
+              : "text-slate-500 dark:text-zinc-400"
+          }
+          statusLine={
+            billing.isMeterCalibrated
+              ? "Deye Gen − KSEB Export"
+              : "Calibrate KSEB meter"
+          }
+        />
+
+        <MetricCard
+          label="Total Home Load"
+          value={
+            billing.isMeterCalibrated &&
+            billing.actualTotalHomeConsumptionKwh !== null &&
+            billing.actualTotalHomeConsumptionKwh !== undefined
+              ? `${billing.actualTotalHomeConsumptionKwh.toFixed(1)} kWh`
+              : "--"
+          }
+          badgeText={billing.isMeterCalibrated ? "Exact" : "Uncalibrated"}
+          badgeTone={billing.isMeterCalibrated ? "emerald" : "neutral"}
+          statusLine={
+            billing.isMeterCalibrated
+              ? "Gen + Import − Export"
+              : "Needs Export & Import"
+          }
+        />
+
+        <MetricCard
+          label="Daily Avg Load"
+          value={
+            billing.isMeterCalibrated &&
+            billing.dailyAvgHomeConsumptionKwh !== null &&
+            billing.dailyAvgHomeConsumptionKwh !== undefined
+              ? `${billing.dailyAvgHomeConsumptionKwh.toFixed(1)} kWh/d`
+              : "--"
+          }
+          statusLine={
+            billing.isMeterCalibrated
+              ? `${billing.daysElapsed}d elapsed average`
+              : "Tap Calibrate above"
+          }
+          className="col-span-2 lg:col-span-1"
         />
       </div>
 

@@ -1,7 +1,10 @@
 import type { PlantConfig } from "@prisma/client";
 import { prisma } from "./prisma";
 import { fetchDeyeIntradayForDate } from "./deye-service";
-import { mergeActualMinuteMap } from "./telemetry-merge";
+import {
+  calibrateIntradayActualMap,
+  mergeActualMinuteMap,
+} from "./telemetry-merge";
 import {
   formatHourMinute12h,
   formatIstDateFull,
@@ -105,9 +108,22 @@ export async function getAnalysisSnapshot(
       }
     }
 
-    const mergedMinutes = mergeActualMinuteMap(readings, logs);
+    const genKwh = Number(
+      (
+        daySummary?.generationKwh ??
+        (readings.length > 0 ? Math.max(...readings.map((r) => r.dayEnergyKwh)) : 0)
+      ).toFixed(2)
+    );
+    const expKwh = Number((daySummary?.exportKwh ?? 0).toFixed(2));
+    const impKwh = Number((daySummary?.importKwh ?? 0).toFixed(2));
 
-    // Aggregate to 30-min buckets across 06:00 AM – 06:30 PM using 5-min history + 1-min live snapshots
+    const mergedMinutes = calibrateIntradayActualMap(
+      mergeActualMinuteMap(readings, logs),
+      genKwh > 0 ? genKwh : undefined,
+      config.capacityKw
+    );
+
+    // Aggregate to 30-min buckets across 06:00 AM – 06:30 PM using calibrated 5-min + 1-min points
     const buckets = new Map<string, { gen: number[]; exp: number[]; imp: number[] }>();
     for (const pt of mergedMinutes.values()) {
       const bMin = Math.floor(pt.minuteOfDay / 30) * 30;
@@ -138,15 +154,6 @@ export async function getAnalysisSnapshot(
         importVal: avg(b?.imp),
       });
     }
-
-    const genKwh = Number(
-      (
-        daySummary?.generationKwh ??
-        (readings.length > 0 ? Math.max(...readings.map((r) => r.dayEnergyKwh)) : 0)
-      ).toFixed(2)
-    );
-    const expKwh = Number((daySummary?.exportKwh ?? 0).toFixed(2));
-    const impKwh = Number((daySummary?.importKwh ?? 0).toFixed(2));
 
     return {
       mode: "day",

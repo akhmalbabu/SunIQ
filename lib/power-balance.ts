@@ -2,11 +2,14 @@ export interface GridLoadResolution {
   exportPowerW: number;
   importPowerW: number;
   consumptionPowerW: number;
+  hasExternalCt: boolean;
 }
 
 /**
- * Resolves KSEB grid export/import direction and home load for a Single-Phase On-Grid
- * (battery-less) solar inverter system across all Deye Cloud field conventions.
+ * Resolves KSEB grid export/import and home load strictly from real inverter hardware signals.
+ * When `externalCtInstalled` is false (default for on-grid inverters without a CT clamp),
+ * home load is never guessed or fabricated (`consumptionPowerW = 0`) and active inverter AC
+ * output flows directly to Main DB / KSEB Grid.
  */
 export function resolveGridAndLoadBalance(input: {
   generationPowerW: number;
@@ -14,9 +17,11 @@ export function resolveGridAndLoadBalance(input: {
   rawPurchasePower?: number | null;
   rawWirePower?: number | null;
   rawConsumptionPower?: number | null;
+  externalCtInstalled?: boolean;
   invertCtDirection?: boolean;
 }): GridLoadResolution {
   const genW = Math.max(0, Math.round(input.generationPowerW || 0));
+  const hasExternalCt = Boolean(input.externalCtInstalled);
   const invert = Boolean(input.invertCtDirection);
 
   const hasGrid =
@@ -35,6 +40,21 @@ export function resolveGridAndLoadBalance(input: {
     input.rawConsumptionPower !== undefined &&
     input.rawConsumptionPower !== null &&
     Number.isFinite(Number(input.rawConsumptionPower));
+
+  if (!hasExternalCt) {
+    // Pure real-data mode without external CT sensor:
+    // Never guess or fabricate home load (consumptionPowerW stays 0).
+    // Inverter AC output (or explicit Deye gridPower if positive) feeds Main DB / KSEB grid.
+    const rawGrid = hasGrid ? Number(input.rawGridPower) : 0;
+    const acOutToGridW =
+      genW > 0 ? (rawGrid > 0 ? Math.round(rawGrid) : genW) : 0;
+    return {
+      exportPowerW: acOutToGridW,
+      importPowerW: 0,
+      consumptionPowerW: 0,
+      hasExternalCt: false,
+    };
+  }
 
   let gridVal = hasGrid ? Number(input.rawGridPower) : 0;
   let purchaseVal = hasPurchase ? Number(input.rawPurchasePower) : 0;
@@ -63,8 +83,8 @@ export function resolveGridAndLoadBalance(input: {
     }
   }
 
-  // Validate whether Deye's consumptionPower comes from an independent CT load meter
-  // rather than a bogus sum like (generationPower + gridPower)
+  // Validate whether Deye consumptionPower is from an independent CT load meter
+  // rather than a bogus sum (generationPower + |gridPower|)
   const bogusSumDiff = Math.abs(consVal - (genW + Math.abs(gridVal)));
   const bogusWireSumDiff =
     wireVal !== null ? Math.abs(consVal - (genW + Math.abs(wireVal))) : Infinity;
@@ -89,18 +109,18 @@ export function resolveGridAndLoadBalance(input: {
       exportPowerW: Math.max(0, netExportW),
       importPowerW: Math.max(0, -netExportW),
       consumptionPowerW,
+      hasExternalCt: true,
     };
   }
 
-  // No external CT load meter (or gridPower tracks inverter AC output while purchasePower == 0)
   if (purchaseVal <= 5 && Math.abs(gridVal) > 0) {
     if (genW === 0) {
-      // On-grid inverter with no battery cannot export at 0 W PV generation
       const impW = Math.round(Math.abs(gridVal));
       return {
         exportPowerW: 0,
         importPowerW: impW,
         consumptionPowerW: impW,
+        hasExternalCt: true,
       };
     }
     const expW = Math.round(Math.abs(gridVal));
@@ -108,10 +128,10 @@ export function resolveGridAndLoadBalance(input: {
       exportPowerW: expW,
       importPowerW: 0,
       consumptionPowerW: Math.max(0, genW - expW),
+      hasExternalCt: true,
     };
   }
 
-  // Signed wirePower fallback when purchasePower and gridPower are both absent
   if (wireVal !== null && wireVal !== 0 && purchaseVal <= 5 && gridVal === 0) {
     if (wireVal < 0) {
       const expW = Math.abs(Math.round(wireVal));
@@ -119,6 +139,7 @@ export function resolveGridAndLoadBalance(input: {
         exportPowerW: expW,
         importPowerW: 0,
         consumptionPowerW: Math.max(0, genW - expW),
+        hasExternalCt: true,
       };
     }
     if (genW === 0) {
@@ -127,6 +148,7 @@ export function resolveGridAndLoadBalance(input: {
         exportPowerW: 0,
         importPowerW: impW,
         consumptionPowerW: impW,
+        hasExternalCt: true,
       };
     }
     if (Math.abs(wireVal - genW) <= Math.max(150, genW * 0.15)) {
@@ -135,6 +157,7 @@ export function resolveGridAndLoadBalance(input: {
         exportPowerW: expW,
         importPowerW: 0,
         consumptionPowerW: Math.max(0, genW - expW),
+        hasExternalCt: true,
       };
     }
     const impW = Math.round(wireVal);
@@ -142,10 +165,10 @@ export function resolveGridAndLoadBalance(input: {
       exportPowerW: 0,
       importPowerW: impW,
       consumptionPowerW: Math.max(0, genW + impW),
+      hasExternalCt: true,
     };
   }
 
-  // Explicit grid import
   if (purchaseVal > 5) {
     const expW = gridVal > 5 ? Math.round(gridVal) : 0;
     const impW = Math.round(purchaseVal);
@@ -153,6 +176,7 @@ export function resolveGridAndLoadBalance(input: {
       exportPowerW: expW,
       importPowerW: impW,
       consumptionPowerW: Math.max(0, genW - expW + impW),
+      hasExternalCt: true,
     };
   }
 
@@ -160,19 +184,37 @@ export function resolveGridAndLoadBalance(input: {
     exportPowerW: 0,
     importPowerW: 0,
     consumptionPowerW: genW,
+    hasExternalCt: true,
   };
 }
 
 /**
- * Guards stored telemetry rows against legacy corrupted consumption readings
- * where consumption was computed as (generation + export) instead of (generation - export).
+ * Computes real DC-to-AC inverter conversion efficiency strictly from measured
+ * DC Input (W) and AC Output (W). Returns 0 if DC input is inactive/unavailable.
  */
-export function sanitizeStoredPowerBalance(input: {
+export function computeDcToAcEfficiencyPct(
+  acOutputW: number,
+  dcInputW: number
+): number {
+  if (dcInputW <= 20 || acOutputW <= 0) return 0;
+  return Number(Math.min(99.9, Math.max(0, (acOutputW / dcInputW) * 100)).toFixed(1));
+}
+
+/**
+ * Resolves stored Home Load wattage only when an external CT sensor is installed;
+ * otherwise returns null so unmeasured Home Load is never guessed.
+ */
+export function resolveStoredHomeLoadW(input: {
   generationPowerW: number;
   exportPowerW: number;
   importPowerW: number;
   consumptionPowerW: number;
-}): number {
+  externalCtInstalled: boolean;
+}): number | null {
+  if (!input.externalCtInstalled) {
+    return null;
+  }
+
   const genW = Math.max(0, Math.round(input.generationPowerW));
   const expW = Math.max(0, Math.round(input.exportPowerW));
   const impW = Math.max(0, Math.round(input.importPowerW));
@@ -195,16 +237,16 @@ export function sanitizeStoredPowerBalance(input: {
 }
 
 /**
- * Normalizes Deye /station/history energy summaries (daily/monthly/yearly) so exported
- * solar energy is consistently credited as exportKwh and respects CT inversion.
+ * Normalizes Deye /station/history energy summaries (daily/monthly/yearly) strictly
+ * from real meter registers with zero guessed default export percentages.
  */
 export function resolveHistoryEnergySummary(input: {
   generationKwh: number;
   rawGridKwh?: number | null;
   rawPurchaseKwh?: number | null;
   rawConsumptionKwh?: number | null;
+  externalCtInstalled?: boolean;
   invertCtDirection?: boolean;
-  defaultExportRatio?: number;
 }): {
   generationKwh: number;
   exportKwh: number;
@@ -212,7 +254,17 @@ export function resolveHistoryEnergySummary(input: {
   consumptionKwh: number;
 } {
   const gen = Math.max(0, Number(input.generationKwh) || 0);
+  const hasExternalCt = Boolean(input.externalCtInstalled);
   const invert = Boolean(input.invertCtDirection);
+
+  if (!hasExternalCt) {
+    return {
+      generationKwh: Number(gen.toFixed(2)),
+      exportKwh: 0,
+      importKwh: 0,
+      consumptionKwh: 0,
+    };
+  }
 
   const hasGrid =
     input.rawGridKwh !== undefined &&
@@ -227,7 +279,7 @@ export function resolveHistoryEnergySummary(input: {
     input.rawConsumptionKwh !== null &&
     Number.isFinite(Number(input.rawConsumptionKwh));
 
-  let rawExp = hasGrid ? Number(input.rawGridKwh) : gen * (input.defaultExportRatio ?? 0.6);
+  let rawExp = hasGrid ? Number(input.rawGridKwh) : 0;
   let rawImp = hasPurchase ? Number(input.rawPurchaseKwh) : 0;
 
   if (rawExp < 0) {

@@ -15,7 +15,9 @@ export interface BillingCalculationInput {
   lifetimeGenerationKwh: number;
   lifetimeSavingsInr: number;
   forecastRemainingGenerationKwh: number;
-  avgDailyConsumptionKwh: number;
+  avgDailyConsumptionKwh: number | null;
+  hasCalibration?: boolean;
+  hasExternalCt?: boolean;
   billingResetDay: number;
   cycleWindow?: OffsetBillingCycleWindow;
   calibrationNote?: string | null;
@@ -44,6 +46,12 @@ export interface BillingSummaryResult {
   estimatedBillOrCreditInr: number;
   isCreditBalance: boolean;
   cycleMoneySavedInr: number;
+  isMeterCalibrated: boolean;
+  directSelfConsumptionKwh: number | null;
+  actualTotalHomeConsumptionKwh: number | null;
+  dailyAvgHomeConsumptionKwh: number | null;
+  calibrationNote: string | null;
+  calibratedAtIso: string | null;
   projectedEndNetBalanceKwh: number;
   projectedEndSurplusLabel: string;
   roi: {
@@ -92,6 +100,26 @@ export function calculateKsebBillingAndRoi(
     exportCreditValueInr = 0;
   }
 
+  const isMeterCalibrated = Boolean(input.hasCalibration || input.hasExternalCt);
+  const directSelfConsumptionKwh = isMeterCalibrated
+    ? Number(Math.max(0, input.cycleGenerationKwh - input.cycleExportKwh).toFixed(2))
+    : null;
+  const actualTotalHomeConsumptionKwh = isMeterCalibrated
+    ? Number(
+        Math.max(
+          0,
+          input.cycleGenerationKwh + input.cycleImportKwh - input.cycleExportKwh
+        ).toFixed(2)
+      )
+    : null;
+  const dailyAvgHomeConsumptionKwh = isMeterCalibrated
+    ? Number(
+        (
+          actualTotalHomeConsumptionKwh! / Math.max(1, window.daysElapsed)
+        ).toFixed(2)
+      )
+    : null;
+
   // Self-consumed solar avoids import tariff; exported solar offsets imported units at import tariff + export APPC credit
   const selfConsumedKwh = Math.max(0, input.cycleGenerationKwh - input.cycleExportKwh);
   const cycleMoneySavedInr = Number(
@@ -102,36 +130,45 @@ export function calculateKsebBillingAndRoi(
     ).toFixed(0)
   );
 
-  // End-of-cycle forecaster
-  const avgSelfConsumptionRatio =
-    input.cycleGenerationKwh > 0
-      ? Math.min(0.65, Math.max(0.25, selfConsumedKwh / input.cycleGenerationKwh))
-      : 0.38;
-  const projectedRemainingExport =
-    input.forecastRemainingGenerationKwh * (1 - avgSelfConsumptionRatio);
-  const projectedRemainingDirectSolar =
-    input.forecastRemainingGenerationKwh * avgSelfConsumptionRatio;
-  const projectedRemainingLoad = input.avgDailyConsumptionKwh * window.daysRemaining;
-  const projectedRemainingImport = Math.max(
-    0,
-    projectedRemainingLoad - projectedRemainingDirectSolar
-  );
+  // End-of-cycle forecaster (strictly calibrated meter math; never guessed ratios)
+  let projectedEndNetBalanceKwh = Number(netBalanceKwh.toFixed(1));
+  let projectedEndSurplusLabel: string;
 
-  const projectedEndNetBalanceKwh = window.isCurrentCycle
-    ? Number(
-        (netBalanceKwh + projectedRemainingExport - projectedRemainingImport).toFixed(1)
-      )
-    : Number(netBalanceKwh.toFixed(1));
+  if (!window.isCurrentCycle) {
+    projectedEndSurplusLabel =
+      netBalanceKwh >= 0
+        ? `Closed with +${netBalanceKwh.toFixed(1)} kWh banked surplus`
+        : `Closed with ${Math.abs(netBalanceKwh).toFixed(1)} kWh net import`;
+  } else if (!isMeterCalibrated) {
+    projectedEndSurplusLabel =
+      "Calibrate KSEB Export & Import meter readings to project cycle end balance";
+  } else {
+    const measuredExportRatio =
+      input.cycleGenerationKwh > 0
+        ? Math.min(1, Math.max(0, input.cycleExportKwh / input.cycleGenerationKwh))
+        : 0;
+    const measuredDirectSelfRatio = 1 - measuredExportRatio;
+    const projectedRemainingExport =
+      input.forecastRemainingGenerationKwh * measuredExportRatio;
+    const projectedRemainingDirectSolar =
+      input.forecastRemainingGenerationKwh * measuredDirectSelfRatio;
+    const avgDailyLoad =
+      dailyAvgHomeConsumptionKwh ?? input.avgDailyConsumptionKwh ?? 0;
+    const projectedRemainingLoad = avgDailyLoad * window.daysRemaining;
+    const projectedRemainingImport = Math.max(
+      0,
+      projectedRemainingLoad - projectedRemainingDirectSolar
+    );
+    projectedEndNetBalanceKwh = Number(
+      (netBalanceKwh + projectedRemainingExport - projectedRemainingImport).toFixed(1)
+    );
+    projectedEndSurplusLabel =
+      projectedEndNetBalanceKwh >= 0
+        ? `Projected +${projectedEndNetBalanceKwh.toFixed(1)} kWh banked surplus by cycle end`
+        : `Projected ${Math.abs(projectedEndNetBalanceKwh).toFixed(1)} kWh net import by cycle end`;
+  }
 
-  const projectedEndSurplusLabel = window.isCurrentCycle
-    ? projectedEndNetBalanceKwh >= 0
-      ? `Projected +${projectedEndNetBalanceKwh.toFixed(1)} kWh banked surplus by cycle end`
-      : `Projected ${Math.abs(projectedEndNetBalanceKwh).toFixed(1)} kWh net import by cycle end`
-    : netBalanceKwh >= 0
-    ? `Closed with +${netBalanceKwh.toFixed(1)} kWh banked surplus`
-    : `Closed with ${Math.abs(netBalanceKwh).toFixed(1)} kWh net import`;
-
-  // ROI payback
+  // ROI payback (zero guessed minimum savings defaults)
   const cumulativeSavingsInr = Math.max(0, Math.round(input.lifetimeSavingsInr));
   const remainingToRecoverInr = Math.max(
     0,
@@ -143,8 +180,8 @@ export function calculateKsebBillingAndRoi(
       : 0;
 
   const avgDailySavings =
-    window.daysElapsed > 0 ? cycleMoneySavedInr / window.daysElapsed : 140;
-  const estimatedMonthlySavingsInr = Math.max(2500, Math.round(avgDailySavings * 30));
+    window.daysElapsed > 0 ? cycleMoneySavedInr / window.daysElapsed : 0;
+  const estimatedMonthlySavingsInr = Math.max(0, Math.round(avgDailySavings * 30));
   const estimatedMonthsRemaining =
     remainingToRecoverInr > 0 && estimatedMonthlySavingsInr > 0
       ? Math.ceil(remainingToRecoverInr / estimatedMonthlySavingsInr)
@@ -173,6 +210,12 @@ export function calculateKsebBillingAndRoi(
     estimatedBillOrCreditInr: estimatedPayableBillInr,
     isCreditBalance: netBalanceKwh >= 0,
     cycleMoneySavedInr,
+    isMeterCalibrated,
+    directSelfConsumptionKwh,
+    actualTotalHomeConsumptionKwh,
+    dailyAvgHomeConsumptionKwh,
+    calibrationNote: input.calibrationNote ?? null,
+    calibratedAtIso: input.calibratedAt ? input.calibratedAt.toISOString() : null,
     projectedEndNetBalanceKwh,
     projectedEndSurplusLabel,
     roi: {
