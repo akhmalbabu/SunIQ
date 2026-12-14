@@ -26,6 +26,9 @@ import {
 } from "@/components/Solar3DSettingsSection";
 import { AnalysisSection } from "@/components/AnalysisSection";
 import { EnvironmentalBenefitsSection } from "@/components/EnvironmentalBenefitsSection";
+import { SmartApplianceAdvisorCard } from "@/components/SmartApplianceAdvisorCard";
+import { PanelCleaningPill } from "@/components/PanelCleaningPill";
+import { LightningSafetyBanner } from "@/components/LightningSafetyBanner";
 import {
   CombinedChartPoint,
   CombinedSolarChart,
@@ -51,7 +54,14 @@ import {
   dayOfYearToDateStr,
   resolvePlantCoordinates,
   resolveSunWindow,
+  type SunWindowBounds,
 } from "@/lib/sun-astronomy";
+import type { PanelCleaningStatus } from "@/lib/smart-features";
+import type { ShadowProfilerResult } from "@/lib/shadow-profiler";
+import type {
+  HourlySolarWeather,
+  WeatherStormAlert,
+} from "@/lib/weather-service";
 import { getIstParts, shiftIstDate } from "@/lib/time";
 
 interface DashboardSnapshot {
@@ -103,20 +113,17 @@ interface DashboardSnapshot {
       longitude?: number;
     };
     todayAvgCloudCoverPct?: number;
-    todaySunWindow?: {
+    todaySunWindow?: Partial<SunWindowBounds> & {
       sunriseIso?: string;
       sunsetIso?: string;
       startHour?: number;
       endHour?: number;
     };
-    todayHourly?: Array<{
-      hour: number;
-      cloudCoverPct: number;
-      irradianceWm2: number;
-      predictedPowerW: number;
-      tempC: number;
-    }>;
+    stormAlert?: WeatherStormAlert;
+    todayHourly?: HourlySolarWeather[];
   };
+  panelCleaning?: PanelCleaningStatus;
+  shadowProfile?: ShadowProfilerResult;
   hourlyAiStatus?: {
     currentHourSlot: number;
     startHour: number;
@@ -222,6 +229,7 @@ export default function OverviewClient() {
   const [refreshing, setRefreshing] = useState(false);
   const [techOpen, setTechOpen] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);
+  const [showShadowProfile, setShowShadowProfile] = useState(false);
 
   // Shared state synchronizing top seamless 3D hero with bottom collapsible 3D Settings card
   const [liveIst, setLiveIst] = useState(() => getIstParts());
@@ -715,6 +723,16 @@ export default function OverviewClient() {
         </button>
       </div>
 
+      {/* Lightning & Surge Safety Banner + Panel Cleaning Status */}
+      <LightningSafetyBanner stormAlert={data.weather?.stormAlert} />
+
+      {data.panelCleaning && (
+        <PanelCleaningPill
+          status={data.panelCleaning}
+          onCleaned={() => void fetchDashboard({ forceRefresh: true })}
+        />
+      )}
+
       {/* 1. Seamless 3D Solar Energy Circulation & Sun-Path Visualizer */}
       <PowerFlowCard
         externalCtInstalled={Boolean(
@@ -748,6 +766,8 @@ export default function OverviewClient() {
         simMinute={simMinute}
         simDoy={simDoy}
         panelPrefs={panelPrefs}
+        shadowProfile={data.shadowProfile}
+        showShadowProfile={showShadowProfile}
       />
 
       {/* Previous / Next Day Switcher */}
@@ -960,6 +980,14 @@ export default function OverviewClient() {
         </div>
       </section>
 
+      {/* Standalone Smart Appliance Window Advisor */}
+      <SmartApplianceAdvisorCard
+        userId={userId}
+        todayHourly={data.weather?.todayHourly ?? []}
+        sunWindow={data.weather?.todaySunWindow}
+        livePowerW={row1.livePowerW}
+      />
+
       {/* 3. Multi-Period Analysis Section */}
       <AnalysisSection />
 
@@ -1126,6 +1154,9 @@ export default function OverviewClient() {
             voltageThresholdV={config.voltageThreshold}
             prefs={panelPrefs}
             syncStatus={layoutSyncStatus}
+            showShadowProfile={showShadowProfile}
+            shadowStatusBadge={data.shadowProfile?.statusBadge}
+            onToggleShadowProfile={setShowShadowProfile}
             onUpdatePanelLayout={handleUpdatePanelLayout}
             onSavePanelLayoutNow={handleSavePanelLayoutNow}
           />

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { MetricCard } from "@/components/MetricCard";
 import { PageLoader } from "@/components/PageLoader";
+import { MonthlyPdfReportTrigger } from "@/components/MonthlyPdfReportTrigger";
 import { useAuth } from "@/components/AuthProvider";
 import {
   fetchWithClientCache,
@@ -225,14 +226,17 @@ export default function BillingAndRoiPage() {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={openModal}
-            className="liquid-press inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3 py-2 shrink-0"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span>Calibrate</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <MonthlyPdfReportTrigger compact />
+            <button
+              type="button"
+              onClick={openModal}
+              className="liquid-press inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3 py-2 shrink-0"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>Calibrate</span>
+            </button>
+          </div>
         </div>
 
         {/* Previous Cycle | Cycle Range | Next Cycle */}

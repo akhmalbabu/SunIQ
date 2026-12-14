@@ -22,7 +22,15 @@ import {
 import { MetricCard } from "@/components/MetricCard";
 import { PageLoader } from "@/components/PageLoader";
 import { PlainAlertCard } from "@/components/PlainAlertCard";
+import { LightningSafetyBanner } from "@/components/LightningSafetyBanner";
+import { VoltageHeatmap24h } from "@/components/VoltageHeatmap24h";
+import { GridLossTrackerSection } from "@/components/GridLossTrackerSection";
 import { useLiveTelemetry } from "@/components/LiveTelemetryProvider";
+import type { WeatherStormAlert } from "@/lib/weather-service";
+import type {
+  MonthlyGridLossSummary,
+  VoltageHeatmap24hSummary,
+} from "@/lib/grid-loss-tracker";
 import { useAuth } from "@/components/AuthProvider";
 import {
   fetchWithClientCache,
@@ -69,6 +77,9 @@ interface OverVoltageResponse {
       gridVoltageV: number | null;
     }>;
   };
+  weather?: {
+    stormAlert?: WeatherStormAlert;
+  };
   overVoltage: {
     liveGridVoltageV: number;
     voltageStatus: {
@@ -87,6 +98,8 @@ interface OverVoltageResponse {
     spikeCount7d: number;
     daytimeTripsTotal: number;
     totalLostKwh: number;
+    monthlyGridLoss?: MonthlyGridLossSummary;
+    voltageHeatmap24h?: VoltageHeatmap24hSummary;
     selectedDayEvents: VoltageEventItem[];
     events: VoltageEventItem[];
   };
@@ -244,6 +257,9 @@ export default function OverVoltagePage() {
         </span>
       </div>
 
+      {/* Live Thunderstorm & Lightning Surge Safety Alert */}
+      <LightningSafetyBanner stormAlert={data.weather?.stormAlert} />
+
       {/* Previous / Selected Date / Next Day Navigation Bar */}
       <div className="rounded-2xl liquid-card px-2.5 sm:px-3 py-2 flex items-center justify-between gap-2">
         <button
@@ -396,6 +412,19 @@ export default function OverVoltagePage() {
           </div>
         )}
       </section>
+
+      {/* 24-Hour KSEB Grid Voltage Heatmap */}
+      {overVoltage.voltageHeatmap24h && (
+        <VoltageHeatmap24h
+          heatmap={overVoltage.voltageHeatmap24h}
+          dateLabel={navigation.selectedDateLabel}
+        />
+      )}
+
+      {/* Monthly Daytime Grid Outage & High-Voltage (>253V) Loss Tracker */}
+      {overVoltage.monthlyGridLoss && (
+        <GridLossTrackerSection monthlyGridLoss={overVoltage.monthlyGridLoss} />
+      )}
 
       {/* Over-Voltage Event Log */}
       <section className="space-y-3">

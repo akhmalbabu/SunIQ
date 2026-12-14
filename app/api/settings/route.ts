@@ -58,6 +58,7 @@ export async function GET(request: NextRequest) {
         panelTilt: config.panelTilt,
         panelAzimuth: config.panelAzimuth,
         panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
+        lastPanelCleanDate: config.lastPanelCleanDate ?? null,
         efficiencyCalFactor: config.efficiencyCalFactor,
         hasGeminiKey: Boolean(effectiveKey),
         maskedGeminiKey: maskGeminiKey(effectiveKey),
@@ -185,6 +186,14 @@ async function handleSaveSettings(request: NextRequest) {
     if (body.panelLayoutConfig !== undefined && body.panelLayoutConfig !== null) {
       data.panelLayoutConfig = serializePanelLayoutPrefs(body.panelLayoutConfig);
     }
+    if (body.lastPanelCleanDate === null) {
+      data.lastPanelCleanDate = null;
+    } else if (
+      typeof body.lastPanelCleanDate === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(body.lastPanelCleanDate.trim())
+    ) {
+      data.lastPanelCleanDate = body.lastPanelCleanDate.trim();
+    }
 
     const ctChanged =
       (data.externalCtInstalled !== undefined &&
@@ -239,6 +248,7 @@ async function handleSaveSettings(request: NextRequest) {
         hasGeminiKey: Boolean(effectiveKey),
         maskedGeminiKey: maskGeminiKey(effectiveKey),
         panelLayoutConfig: sanitizePanelLayoutPrefs(updated.panelLayoutConfig),
+        lastPanelCleanDate: updated.lastPanelCleanDate ?? null,
       },
       { headers: { "Cache-Control": "no-store" } }
     );

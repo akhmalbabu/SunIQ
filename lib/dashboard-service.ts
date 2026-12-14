@@ -20,6 +20,15 @@ import {
 } from "./sun-astronomy";
 import { sanitizePanelLayoutPrefs } from "./solar-3d-config";
 import {
+  computePanelCleaningStatus,
+  computeSmartApplianceAdvice,
+} from "./smart-features";
+import { analyzeShadowProfileAndHealth } from "./shadow-profiler";
+import {
+  build24HourVoltageHeatmap,
+  computeMonthlyGridLossReport,
+} from "./grid-loss-tracker";
+import {
   formatIstDateFull,
   formatIstDateTime12h,
   formatIstTime12h,
@@ -141,6 +150,13 @@ export async function getCompleteDashboardSnapshot(options: {
   const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(todayIst);
   const cycleWindow = getBillingCycleWindow(config.billingResetDay);
 
+  const monthStartStr = `${selectedMonthPrefix}-01`;
+  const analyticsRangeStartStr =
+    monthStartStr < shiftIstDate(todayIst, -14)
+      ? monthStartStr
+      : shiftIstDate(todayIst, -14);
+  const { startUtc: analyticsStartUtc } = getIstDayBounds(analyticsRangeStartStr);
+
   // Execute all dashboard & weather DB reads in a single parallel batch
   const [
     weatherCacheRow,
@@ -162,6 +178,8 @@ export async function getCompleteDashboardSnapshot(options: {
     calibration,
     cycleSummaries,
     currentHourAiReport,
+    analyticsReadings,
+    analyticsLogs,
   ] = await Promise.all([
     prisma.weatherCache.findUnique({ where: { userId } }),
     prisma.dailySummary.findMany({
@@ -260,6 +278,27 @@ export async function getCompleteDashboardSnapshot(options: {
         },
       },
       select: { id: true },
+    }),
+    prisma.telemetryReading.findMany({
+      where: {
+        userId,
+        timestamp: { gte: analyticsStartUtc, lte: todayEndUtc },
+      },
+      select: { timestamp: true, powerW: true, gridVoltageV: true },
+      orderBy: { timestamp: "asc" },
+    }),
+    prisma.telemetryLog.findMany({
+      where: {
+        userId,
+        dateStr: { gte: analyticsRangeStartStr, lte: todayIst },
+      },
+      select: {
+        dateStr: true,
+        minuteKey: true,
+        generationPowerW: true,
+        gridVoltageV: true,
+      },
+      orderBy: [{ dateStr: "asc" }, { minuteKey: "asc" }],
     }),
   ]);
 
@@ -667,23 +706,63 @@ export async function getCompleteDashboardSnapshot(options: {
     allRecentVoltageEvents.reduce((s, e) => s + e.estimatedLostKwh, 0).toFixed(2)
   );
 
-  // Rain / cleaning days
-  const rainyPastDays = weather.pastDaysSummary.filter(
-    (d) => d.weatherCode >= 61 || d.weatherCode >= 80
-  );
-  const daysSinceRain =
-    rainyPastDays.length > 0
-      ? Math.max(
-          1,
-          Math.round(
-            (Date.now() -
-              new Date(
-                `${rainyPastDays[rainyPastDays.length - 1].date}T12:00:00+05:30`
-              ).getTime()) /
-              86_400_000
-          )
-        )
-      : 16;
+  // 2. Smart Panel Cleaning & Rain Auto-Reset Status
+  const todayForecastSummary =
+    weather.forecast7Days.find((d) => d.date === todayIst) ?? null;
+  const panelCleaning = computePanelCleaningStatus({
+    todayIst,
+    lastPanelCleanDate: config.lastPanelCleanDate,
+    lastSignificantRainDate: weather.lastSignificantRainDate,
+    pastDaysSummary: weather.pastDaysSummary,
+    todaySummary: todayForecastSummary,
+    dailySummaries: selectedYearDaily,
+    efficiencyCalFactor: weather.efficiencyCalFactor,
+  });
+
+  // 3. 3D Shadow Profiler & Temperature-Normalized Panel Efficiency Health (%)
+  const fourteenDaysAgoMs = Date.now() - 14 * 86_400_000;
+  const fourteenDaysAgoDate = shiftIstDate(todayIst, -14);
+  const shadowProfile = analyzeShadowProfileAndHealth({
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+    capacityKw: config.capacityKw,
+    voltageThresholdV: config.voltageThreshold,
+    readings: analyticsReadings.filter((r) => r.timestamp.getTime() >= fourteenDaysAgoMs),
+    logs: analyticsLogs.filter((l) => l.dateStr >= fourteenDaysAgoDate),
+    hourlyByDateMap: weather.hourlyByDateMap,
+  });
+
+  // 4. Monthly KSEB Grid Outage & Over-Voltage (>253V) Loss Tracker + 24-Hour Heatmap
+  const monthNames = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  ];
+  const [mYr, mMo] = selectedMonthPrefix.split("-").map(Number);
+  const monthLabel =
+    mYr && mMo ? `${monthNames[mMo - 1]} ${mYr}` : selectedMonthPrefix;
+
+  const monthlyGridLoss = computeMonthlyGridLossReport({
+    monthPrefix: selectedMonthPrefix,
+    monthLabel,
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+    capacityKw: config.capacityKw,
+    importTariffInr: config.importTariffInr,
+    readings: analyticsReadings,
+    logs: analyticsLogs,
+    persistedEvents: allRecentVoltageEvents,
+    hourlyByDateMap: weather.hourlyByDateMap,
+  });
+
+  const voltageHeatmap24h = build24HourVoltageHeatmap({
+    dateStr: requestedDate,
+    readings: selectedReadings,
+    logs: selectedLogs,
+    liveOverlay:
+      isToday && liveGridVoltageV > 0
+        ? { hour: ist.hour, gridVoltageV: liveGridVoltageV }
+        : null,
+  });
 
   const advisorCards = buildSmartAdvisorCards({
     livePowerW,
@@ -693,8 +772,19 @@ export async function getCompleteDashboardSnapshot(options: {
     weather,
     recentPeakVoltageV: todayPeakVoltageV,
     recentTripCount7d: spikes7d.length,
-    daysSinceLastRainOrClean: daysSinceRain,
+    daysSinceLastRainOrClean: panelCleaning.dryDays,
     efficiencyCalFactor: weather.efficiencyCalFactor,
+  });
+
+  const isGeneratingDaylight =
+    livePowerW >= 25 &&
+    ist.hour >= weather.todaySunWindow.startHour &&
+    ist.hour <= weather.todaySunWindow.endHour;
+  const applianceAdvice = computeSmartApplianceAdvice({
+    todayHourly: weather.todayHourly,
+    sunWindow: weather.todaySunWindow,
+    livePowerW,
+    isGeneratingDaylight,
   });
 
   const voltageStatus = classifyVoltage(
@@ -783,6 +873,7 @@ export async function getCompleteDashboardSnapshot(options: {
       panelTilt: config.panelTilt,
       panelAzimuth: config.panelAzimuth,
       panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
+      lastPanelCleanDate: config.lastPanelCleanDate ?? null,
       efficiencyCalFactor: weather.efficiencyCalFactor,
       voltageNominal: config.voltageNominal,
       voltageWarning: config.voltageWarning,
@@ -876,6 +967,9 @@ export async function getCompleteDashboardSnapshot(options: {
       },
     },
     weather,
+    panelCleaning,
+    shadowProfile,
+    applianceAdvice,
     hourlyAiStatus: {
       currentHourSlot: ist.hour,
       startHour: weather.todaySunWindow.startHour,
@@ -896,6 +990,8 @@ export async function getCompleteDashboardSnapshot(options: {
       spikeCount7d: spikes7d.length,
       daytimeTripsTotal,
       totalLostKwh,
+      monthlyGridLoss,
+      voltageHeatmap24h,
       selectedDayEvents: selectedDayVoltageEvents.map((e) => ({
         id: e.id,
         timestampIso: e.timestamp.toISOString(),

@@ -48,6 +48,9 @@ interface Solar3DSettingsSectionProps {
   voltageThresholdV: number;
   prefs: PanelLayoutPreferences;
   syncStatus: PanelLayoutSyncStatus;
+  showShadowProfile?: boolean;
+  shadowStatusBadge?: string;
+  onToggleShadowProfile?: (show: boolean) => void;
   onUpdatePanelLayout: (next: PanelLayoutPreferences) => void;
   onSavePanelLayoutNow: () => void;
 }
@@ -75,6 +78,9 @@ export function Solar3DSettingsSection({
   voltageThresholdV,
   prefs,
   syncStatus,
+  showShadowProfile = false,
+  shadowStatusBadge = "Zero Recurring Shading",
+  onToggleShadowProfile,
   onUpdatePanelLayout,
   onSavePanelLayoutNow,
 }: Solar3DSettingsSectionProps) {
@@ -212,6 +218,23 @@ export function Solar3DSettingsSection({
                 />
               </label>
             </div>
+
+            {onToggleShadowProfile && (
+              <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-white/30 dark:border-white/[0.06]">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-zinc-300 tabular-nums">
+                  {shadowStatusBadge}
+                </span>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-[11px] font-semibold text-slate-800 dark:text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={showShadowProfile}
+                    onChange={(e) => onToggleShadowProfile(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-emerald-600 cursor-pointer"
+                  />
+                  <span>Show Shadow Profile</span>
+                </label>
+              </div>
+            )}
           </div>
 
           {/* Single-Roof Column-by-Column Configurator (Account-Synced) */}

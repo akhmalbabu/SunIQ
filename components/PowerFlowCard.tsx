@@ -21,6 +21,7 @@ import {
   simulateSolarPowerAtTime,
 } from "@/lib/sun-astronomy";
 import type { IstParts } from "@/lib/time";
+import type { ShadowProfilerResult } from "@/lib/shadow-profiler";
 
 export interface PowerFlowCardProps {
   externalCtInstalled?: boolean;
@@ -54,6 +55,8 @@ export interface PowerFlowCardProps {
   simMinute?: number;
   simDoy?: number;
   panelPrefs?: PanelLayoutPreferences;
+  shadowProfile?: ShadowProfilerResult | null;
+  showShadowProfile?: boolean;
 }
 
 function fmtKw(watts: number): string {
@@ -93,6 +96,8 @@ export function PowerFlowCard({
   simMinute = 720,
   simDoy = 1,
   panelPrefs = DEFAULT_PANEL_LAYOUT_PREFS,
+  shadowProfile = null,
+  showShadowProfile = false,
 }: PowerFlowCardProps) {
   const [webglError, setWebglError] = useState<string | null>(null);
 
@@ -259,8 +264,8 @@ export function PowerFlowCard({
         aria-label="3D Solar Energy Circulation & Sun-Path Visualizer"
         className="relative w-full min-w-0 overflow-visible"
       >
-        {/* Whisper-quiet top-center astronomical pill */}
-        <div className="flex justify-center mb-1">
+        {/* Whisper-quiet top-center astronomical + health/shadow status strip */}
+        <div className="flex flex-wrap items-center justify-center gap-1.5 mb-1">
           <div className="inline-flex items-center gap-1.5 rounded-full bg-white/60 dark:bg-white/[0.03] backdrop-blur-md border border-white/65 dark:border-white/[0.08] px-3 py-1 text-[10px] sm:text-[11px] font-medium text-slate-700 dark:text-zinc-200 tabular-nums max-w-full">
             <span
               className={`h-1.5 w-1.5 rounded-full shrink-0 ${
@@ -279,6 +284,28 @@ export function PowerFlowCard({
               </span>
             )}
           </div>
+
+          {shadowProfile && (
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-white/60 dark:bg-white/[0.03] backdrop-blur-md border border-white/65 dark:border-white/[0.08] px-2.5 py-1 text-[10px] sm:text-[11px] font-medium tabular-nums">
+              {shadowProfile.panelHealthPct !== null && (
+                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                  {shadowProfile.panelHealthLabel}
+                </span>
+              )}
+              {shadowProfile.panelHealthPct !== null && (
+                <span className="opacity-40">•</span>
+              )}
+              <span
+                className={
+                  shadowProfile.hasRecurringShading
+                    ? "text-amber-700 dark:text-amber-300 font-medium"
+                    : "text-slate-600 dark:text-zinc-300"
+                }
+              >
+                {shadowProfile.statusBadge}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Seamless Alpha-Transparent 3D Stage (Zero overflow clipping) */}
@@ -289,6 +316,7 @@ export function PowerFlowCard({
             dateStr={activeDateStr}
             sunriseMinute={activeSunWindow.sunriseMinute}
             sunsetMinute={activeSunWindow.sunsetMinute}
+            activeMinute={activeMinute}
             elevationDeg={solarPos.elevationDeg}
             azimuthDeg={solarPos.azimuthDeg}
             isDaylight={solarPos.isDaylight}
@@ -302,6 +330,8 @@ export function PowerFlowCard({
             gridVoltageV={gridVoltageV}
             voltageThresholdV={voltageThresholdV}
             panelLayout={panelPrefs}
+            shadowWindows={shadowProfile?.windows}
+            showShadowProfile={showShadowProfile}
             onWebGLFailure={(msg) => setWebglError(msg)}
           />
 

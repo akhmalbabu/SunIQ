@@ -12,6 +12,10 @@ import {
   solarAnglesToWorldPoint,
   type RoofFacingDirection,
 } from "@/lib/sun-astronomy";
+import type {
+  RecurringShadowWindow,
+  ShadowEdge,
+} from "@/lib/shadow-profiler";
 
 export interface Solar3DSceneProps {
   latitude: number;
@@ -19,6 +23,7 @@ export interface Solar3DSceneProps {
   dateStr: string;
   sunriseMinute?: number;
   sunsetMinute?: number;
+  activeMinute?: number;
   elevationDeg: number;
   azimuthDeg: number;
   isDaylight: boolean;
@@ -32,10 +37,39 @@ export interface Solar3DSceneProps {
   gridVoltageV: number;
   voltageThresholdV: number;
   panelLayout: PanelLayoutPreferences;
+  shadowWindows?: RecurringShadowWindow[];
+  showShadowProfile?: boolean;
   onWebGLFailure?: (reason: string) => void;
 }
 
 const SUN_ARC_RADIUS = 7.4;
+
+function createShadowGradientTexture(edge: ShadowEdge): THREE.CanvasTexture {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    let grad: CanvasGradient;
+    if (edge === "west") {
+      grad = ctx.createLinearGradient(0, 0, 210, 0);
+    } else if (edge === "east") {
+      grad = ctx.createLinearGradient(256, 0, 46, 0);
+    } else if (edge === "north") {
+      grad = ctx.createLinearGradient(0, 0, 0, 210);
+    } else {
+      grad = ctx.createLinearGradient(0, 256, 0, 46);
+    }
+    grad.addColorStop(0, "rgba(2, 6, 23, 0.85)");
+    grad.addColorStop(0.55, "rgba(2, 6, 23, 0.42)");
+    grad.addColorStop(1, "rgba(2, 6, 23, 0)");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 256, 256);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
 
 function createSolarCellTexture(): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
@@ -637,6 +671,22 @@ export function Solar3DScene(props: Solar3DSceneProps) {
 
     let roofDeckAndPanels: THREE.Group | null = null;
     let roofGeos: THREE.BufferGeometry[] = [];
+    let shadowOverlayMesh: THREE.Mesh | null = null;
+    let shadowOverlayGeo: THREE.BufferGeometry | null = null;
+    const shadowTextures: Record<ShadowEdge, THREE.CanvasTexture> = {
+      west: createShadowGradientTexture("west"),
+      east: createShadowGradientTexture("east"),
+      north: createShadowGradientTexture("north"),
+      south: createShadowGradientTexture("south"),
+    };
+    const shadowOverlayMat = new THREE.MeshBasicMaterial({
+      map: shadowTextures.west,
+      transparent: true,
+      opacity: 0.65,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    let currentShadowEdge: ShadowEdge = "west";
     let columnTargetsWorld: THREE.Vector3[] = [new THREE.Vector3(-0.65, 2.7, -0.15)];
     let dcCurve: THREE.CatmullRomCurve3 = new THREE.CatmullRomCurve3([
       new THREE.Vector3(0.4, 2.5, -0.15),
@@ -651,6 +701,12 @@ export function Solar3DScene(props: Solar3DSceneProps) {
         singleRoofPivot.remove(roofDeckAndPanels);
         roofGeos.forEach((g) => g.dispose());
         roofGeos = [];
+      }
+      if (shadowOverlayMesh) {
+        singleRoofPivot.remove(shadowOverlayMesh);
+        shadowOverlayGeo?.dispose();
+        shadowOverlayMesh = null;
+        shadowOverlayGeo = null;
       }
       if (dcTubeMesh) {
         scene.remove(dcTubeMesh);
@@ -669,6 +725,16 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       roofDeckAndPanels = built.group;
       roofGeos = built.geometries;
       singleRoofPivot.add(roofDeckAndPanels);
+
+      shadowOverlayGeo = new THREE.PlaneGeometry(
+        built.deckW * 0.96,
+        built.deckD * 0.94
+      );
+      shadowOverlayMesh = new THREE.Mesh(shadowOverlayGeo, shadowOverlayMat);
+      shadowOverlayMesh.rotation.x = -Math.PI / 2;
+      shadowOverlayMesh.position.set(0, 0.145, 0);
+      shadowOverlayMesh.visible = false;
+      singleRoofPivot.add(shadowOverlayMesh);
 
       const tiltRad = (Math.min(45, Math.max(0, safeLayout.tiltDeg)) * Math.PI) / 180;
       singleRoofPivot.position.set(
@@ -998,6 +1064,45 @@ export function Solar3DScene(props: Solar3DSceneProps) {
         : 0.08;
       cloudGroup.rotation.y = elapsed * 0.015;
 
+      // Directional 3D Roof Shadow Overlay when active time hits shading window or Show Shadow Profile is ON
+      if (shadowOverlayMesh) {
+        const activeMin = s.activeMinute ?? 720;
+        const windows = s.shadowWindows ?? [];
+        const matchedWindow =
+          windows.find(
+            (w) => activeMin >= w.startMinute && activeMin <= w.endMinute
+          ) ?? (s.showShadowProfile ? windows[0] : undefined);
+
+        if (matchedWindow && s.isDaylight) {
+          if (currentShadowEdge !== matchedWindow.affectedEdge) {
+            currentShadowEdge = matchedWindow.affectedEdge;
+            shadowOverlayMat.map = shadowTextures[currentShadowEdge];
+            shadowOverlayMat.needsUpdate = true;
+          }
+          shadowOverlayMat.opacity = Math.min(
+            0.78,
+            Math.max(0.42, matchedWindow.avgLossPct / 100)
+          );
+          shadowOverlayMesh.visible = true;
+        } else if (s.showShadowProfile && s.isDaylight && s.elevationDeg < 35) {
+          const sunEdge: ShadowEdge =
+            s.azimuthDeg >= 200
+              ? "west"
+              : s.azimuthDeg <= 160
+              ? "east"
+              : "south";
+          if (currentShadowEdge !== sunEdge) {
+            currentShadowEdge = sunEdge;
+            shadowOverlayMat.map = shadowTextures[sunEdge];
+            shadowOverlayMat.needsUpdate = true;
+          }
+          shadowOverlayMat.opacity = 0.28;
+          shadowOverlayMesh.visible = true;
+        } else {
+          shadowOverlayMesh.visible = false;
+        }
+      }
+
       // Home interior light & optional Orange Home Load flow ONLY when external CT sensor is installed
       const ctEnabled = Boolean(s.hasExternalCt);
       const measuredHomeW = ctEnabled ? Math.max(0, s.homeLoadW ?? 0) : 0;
@@ -1104,6 +1209,8 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       beamMat.dispose();
       sunArcMat.dispose();
       tubeMatDc.dispose();
+      shadowOverlayMat.dispose();
+      Object.values(shadowTextures).forEach((tex) => tex.dispose());
       disposeObjectSubtree(scene);
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {

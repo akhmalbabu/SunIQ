@@ -29,6 +29,10 @@ import {
 import { MetricCard } from "@/components/MetricCard";
 import { PageLoader } from "@/components/PageLoader";
 import { AutonomousHourlyReportSection } from "@/components/AutonomousHourlyReportSection";
+import { SmartApplianceAdvisorCard } from "@/components/SmartApplianceAdvisorCard";
+import { PanelCleaningPill } from "@/components/PanelCleaningPill";
+import { LightningSafetyBanner } from "@/components/LightningSafetyBanner";
+import { MonthlyPdfReportTrigger } from "@/components/MonthlyPdfReportTrigger";
 import { useLiveTelemetry } from "@/components/LiveTelemetryProvider";
 import { useAuth } from "@/components/AuthProvider";
 import {
@@ -41,6 +45,12 @@ import {
   computeSunriseSunsetForDate,
   resolvePlantCoordinates,
 } from "@/lib/sun-astronomy";
+import type { PanelCleaningStatus } from "@/lib/smart-features";
+import type { ShadowProfilerResult } from "@/lib/shadow-profiler";
+import type {
+  HourlySolarWeather,
+  WeatherStormAlert,
+} from "@/lib/weather-service";
 import { getIstParts, shiftIstDate } from "@/lib/time";
 
 interface HourlyWeatherPoint {
@@ -116,9 +126,12 @@ interface WeatherApiResponse {
     todayPeakPowerW: number;
     todayPeakTime12h?: string;
     todayPeakWindow12h: string;
-    todayHourly: HourlyWeatherPoint[];
+    stormAlert?: WeatherStormAlert;
+    todayHourly: HourlySolarWeather[];
     forecast7Days: DailyForecastItem[];
   };
+  panelCleaning?: PanelCleaningStatus;
+  shadowProfile?: ShadowProfilerResult;
   advisorCards: SmartAdvisorCard[];
   chartSeries: Array<{
     timeKey: string;
@@ -458,6 +471,35 @@ export default function WeatherAndAiPage() {
         </button>
       </div>
 
+      {/* Thunderstorm Lightning Safety Banner + Panel Cleaning & Health Status */}
+      <LightningSafetyBanner stormAlert={weather.stormAlert} />
+
+      {data.panelCleaning && (
+        <PanelCleaningPill
+          status={data.panelCleaning}
+          onCleaned={() => void loadWeather({ date: selectedDate, force: true })}
+        />
+      )}
+
+      {data.shadowProfile && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium tabular-nums">
+          {data.shadowProfile.panelHealthPct !== null && (
+            <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+              {data.shadowProfile.panelHealthLabel}
+            </span>
+          )}
+          <span
+            className={`inline-flex items-center rounded-full border px-2.5 py-0.5 ${
+              data.shadowProfile.hasRecurringShading
+                ? "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                : "border-slate-300/60 dark:border-white/10 liquid-subcard text-slate-600 dark:text-zinc-300"
+            }`}
+          >
+            {data.shadowProfile.statusBadge}
+          </span>
+        </div>
+      )}
+
       {/* Top Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4 items-stretch">
         <MetricCard
@@ -686,6 +728,14 @@ export default function WeatherAndAiPage() {
         </div>
       </section>
 
+      {/* Standalone Smart Appliance Window Advisor */}
+      <SmartApplianceAdvisorCard
+        userId={userId}
+        todayHourly={weather.todayHourly}
+        sunWindow={weather.todaySunWindow}
+        livePowerW={liveOverlay ? liveOverlay.metrics.generationPowerW : 0}
+      />
+
       {/* Built-in Smart AI Advisor */}
       <section className="space-y-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -753,16 +803,19 @@ export default function WeatherAndAiPage() {
 
       {/* Interactive Gemini AI Solar Chat */}
       <section className="rounded-2xl liquid-card p-3.5 sm:p-5 space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Bot className="h-4 w-4 text-emerald-600" />
             <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-50">
               Solar AI Chat (English &amp; മലയാളം)
             </h2>
           </div>
-          <span className="rounded-full liquid-subcard px-2.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-zinc-300">
-            {activeModel}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <MonthlyPdfReportTrigger compact />
+            <span className="rounded-full liquid-subcard px-2.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-zinc-300">
+              {activeModel}
+            </span>
+          </div>
         </div>
 
         <div className="flex flex-wrap gap-1.5">

@@ -51,6 +51,7 @@ model PlantConfig {
   panelTilt             Float     @default(12.0)
   panelAzimuth          Float     @default(-15.0)
   panelLayoutConfig     String?
+  lastPanelCleanDate    String?
   efficiencyCalFactor   Float     @default(0.95)
   calibrationNote       String?
   geminiApiKey          String?

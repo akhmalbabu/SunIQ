@@ -4,6 +4,13 @@ import { requireAuthWithConfig } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { buildSmartAdvisorCards } from "@/lib/ai-advisor";
 import {
+  computePanelCleaningStatus,
+  computeSmartApplianceAdvice,
+} from "@/lib/smart-features";
+import { analyzeShadowProfileAndHealth } from "@/lib/shadow-profiler";
+import { resolvePlantCoordinates } from "@/lib/sun-astronomy";
+import { sanitizePanelLayoutPrefs } from "@/lib/solar-3d-config";
+import {
   getHourlyWeatherForDate,
   getWeatherAndSolarForecast,
   isWeatherCacheStale,
@@ -43,6 +50,8 @@ async function buildWeatherDateResponse(
   const { startUtc, endUtc } = getIstDayBounds(selectedDate);
   const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(todayIst);
   const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000);
+  const fourteenDaysAgoDate = shiftIstDate(todayIst, -14);
+  const { startUtc: fourteenDaysStartUtc } = getIstDayBounds(fourteenDaysAgoDate);
 
   const [
     weatherCacheRow,
@@ -55,6 +64,8 @@ async function buildWeatherDateResponse(
     todayVoltageLogs,
     spikes7d,
     selectedDaySummary,
+    recentShadowReadings,
+    recentShadowLogs,
   ] = await Promise.all([
     prisma.weatherCache.findUnique({ where: { userId } }),
     prisma.dailySummary.findMany({
@@ -131,6 +142,27 @@ async function buildWeatherDateResponse(
           where: { userId_date: { userId, date: selectedDate } },
           select: { generationKwh: true },
         }),
+    prisma.telemetryReading.findMany({
+      where: {
+        userId,
+        timestamp: { gte: fourteenDaysStartUtc, lte: todayEndUtc },
+      },
+      select: { timestamp: true, powerW: true, gridVoltageV: true },
+      orderBy: { timestamp: "asc" },
+    }),
+    prisma.telemetryLog.findMany({
+      where: {
+        userId,
+        dateStr: { gte: fourteenDaysAgoDate, lte: todayIst },
+      },
+      select: {
+        dateStr: true,
+        minuteKey: true,
+        generationPowerW: true,
+        gridVoltageV: true,
+      },
+      orderBy: [{ dateStr: "asc" }, { minuteKey: "asc" }],
+    }),
   ]);
 
   const weatherStale = !forceRefresh && isWeatherCacheStale(weatherCacheRow, config);
@@ -191,22 +223,39 @@ async function buildWeatherDateResponse(
         liveGridVoltageV
       );
 
-  const rainyPastDays = weather.pastDaysSummary.filter(
-    (d) => d.weatherCode >= 61 || d.weatherCode >= 80
-  );
-  const daysSinceRain =
-    rainyPastDays.length > 0
-      ? Math.max(
-          1,
-          Math.round(
-            (Date.now() -
-              new Date(
-                `${rainyPastDays[rainyPastDays.length - 1].date}T12:00:00+05:30`
-              ).getTime()) /
-              86_400_000
-          )
-        )
-      : 16;
+  const todayForecastSummary =
+    weather.forecast7Days.find((d) => d.date === todayIst) ?? null;
+  const panelCleaning = computePanelCleaningStatus({
+    todayIst,
+    lastPanelCleanDate: config.lastPanelCleanDate,
+    lastSignificantRainDate: weather.lastSignificantRainDate,
+    pastDaysSummary: weather.pastDaysSummary,
+    todaySummary: todayForecastSummary,
+    dailySummaries: pastCompletedRows.map((d) => ({ ...d, isCompleted: true })),
+    efficiencyCalFactor: weather.efficiencyCalFactor,
+  });
+
+  const coords = resolvePlantCoordinates(config.latitude, config.longitude);
+  const shadowProfile = analyzeShadowProfileAndHealth({
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+    capacityKw: config.capacityKw,
+    voltageThresholdV: config.voltageThreshold,
+    readings: recentShadowReadings,
+    logs: recentShadowLogs,
+    hourlyByDateMap: weather.hourlyByDateMap,
+  });
+
+  const istNow = getIstParts();
+  const applianceAdvice = computeSmartApplianceAdvice({
+    todayHourly: weather.todayHourly,
+    sunWindow: weather.todaySunWindow,
+    livePowerW,
+    isGeneratingDaylight:
+      livePowerW >= 25 &&
+      istNow.hour >= weather.todaySunWindow.startHour &&
+      istNow.hour <= weather.todaySunWindow.endHour,
+  });
 
   const advisorCards = buildSmartAdvisorCards({
     livePowerW,
@@ -216,7 +265,7 @@ async function buildWeatherDateResponse(
     weather,
     recentPeakVoltageV: todayPeakVoltageV,
     recentTripCount7d: spikes7d,
-    daysSinceLastRainOrClean: daysSinceRain,
+    daysSinceLastRainOrClean: panelCleaning.dryDays,
     efficiencyCalFactor: weather.efficiencyCalFactor,
   });
 
@@ -260,6 +309,17 @@ async function buildWeatherDateResponse(
     weatherStale,
     payload: {
       weather: view.weather,
+      configSummary: {
+        plantName: config.plantName,
+        capacityKw: config.capacityKw,
+        panelTilt: config.panelTilt,
+        panelAzimuth: config.panelAzimuth,
+        panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
+        lastPanelCleanDate: config.lastPanelCleanDate ?? null,
+      },
+      panelCleaning,
+      shadowProfile,
+      applianceAdvice,
       advisorCards,
       chartSeries,
       mergedCurve,

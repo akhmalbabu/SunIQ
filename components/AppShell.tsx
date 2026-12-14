@@ -184,7 +184,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <div className="min-h-[100dvh] max-w-full flex flex-col text-slate-900 dark:text-zinc-50 overflow-x-hidden">
+    <div className="print:hidden min-h-[100dvh] max-w-full flex flex-col text-slate-900 dark:text-zinc-50 overflow-x-hidden">
       {/* Top Frosted Glass Sticky Header */}
       <header className="sticky top-0 z-30 pt-[env(safe-area-inset-top)] border-b border-white/60 dark:border-white/[0.08] bg-white/55 dark:bg-[#060A12]/65 backdrop-blur-2xl">
         <div className="mx-auto max-w-7xl px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">

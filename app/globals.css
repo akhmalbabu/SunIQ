@@ -115,3 +115,16 @@ html.dark .liquid-floating-nav {
 .liquid-press:active {
   transform: scale(0.98);
 }
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #0f172a !important;
+  }
+}

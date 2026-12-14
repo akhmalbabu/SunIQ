@@ -22,6 +22,7 @@ import {
   makeIstDate,
   shiftIstDate,
 } from "./time";
+import { computeSunriseSunsetForDate, resolvePlantCoordinates } from "./sun-astronomy";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -902,15 +903,68 @@ async function detectAndStoreVoltageEvent(params: {
   powerW: number;
   warningV: number;
   thresholdV: number;
+  latitude?: number | null;
+  longitude?: number | null;
   source: string;
 }) {
-  if (params.gridVoltageV < params.warningV) return;
+  const ist = getIstParts(params.timestamp);
+  const coords = resolvePlantCoordinates(params.latitude, params.longitude);
+  const sunWin = computeSunriseSunsetForDate({
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+    dateStr: ist.dateStr,
+  });
+  const minOfDay = ist.hour * 60 + ist.minute;
+  const inSunlitHours =
+    minOfDay >= sunWin.sunriseMinute + 20 && minOfDay <= sunWin.sunsetMinute - 20;
+
+  const isPowerCut = inSunlitHours && params.gridVoltageV <= 15 && params.powerW <= 30;
+  const isOver253Trip = inSunlitHours && params.gridVoltageV > 253 && params.powerW <= 100;
+
+  if (!isPowerCut && !isOver253Trip && params.gridVoltageV < params.warningV) {
+    return;
+  }
+
+  const roundedTs = new Date(
+    Math.floor(params.timestamp.getTime() / (5 * 60_000)) * 5 * 60_000
+  );
+
+  if (isPowerCut) {
+    await prisma.voltageEvent.upsert({
+      where: {
+        userId_timestamp_peakVoltageV: {
+          userId: params.userId,
+          timestamp: roundedTs,
+          peakVoltageV: 0,
+        },
+      },
+      update: {
+        eventType: "power_cut",
+        isDaytimeTrip: true,
+      },
+      create: {
+        userId: params.userId,
+        timestamp: roundedTs,
+        peakVoltageV: 0,
+        durationSec: 300,
+        eventType: "power_cut",
+        isDaytimeTrip: true,
+        estimatedLostKwh: 0.25,
+        title: "KSEB Power Line Outage Detected",
+        explanation:
+          "Your grid-tied solar inverter paused export during sunlit hours because incoming KSEB L1 voltage dropped offline (0V).",
+        tip: "Solar export will automatically reconnect within 3–5 minutes after KSEB street supply returns.",
+        rawCode: "GRID_0V_CUT",
+        rawDetails: `Grid L1 voltage measured ${params.gridVoltageV.toFixed(1)}V with 0W export during daylight.`,
+        source: params.source,
+      },
+    });
+    return;
+  }
 
   const isOver = params.gridVoltageV >= params.thresholdV;
-  const isDaytime = isDaytimeWindowIst(params.timestamp);
-  const isTrip = isOver && isDaytime && params.powerW < 80;
+  const isTrip = isOver253Trip || (isOver && inSunlitHours && params.powerW < 80);
   const eventType = isTrip ? "daytime_trip" : isOver ? "overvoltage" : "warning";
-  const roundedTs = new Date(Math.floor(params.timestamp.getTime() / (5 * 60_000)) * 5 * 60_000);
   const translated = translateVoltageSpike(
     params.gridVoltageV,
     params.thresholdV,
@@ -1508,7 +1562,42 @@ async function syncDeyeAlertsWindow(params: {
       });
       syncedAlerts++;
 
-      if (/F33|F34|F41|F29|F56|G01|O\s*verVolt|Over\s*Volt/i.test(`${code} ${msg}`)) {
+      if (/F35|No\s*AC\s*Grid|Grid\s*Loss|Utility\s*Loss|AC_UV|Grid\s*Disconnect/i.test(`${code} ${msg}`)) {
+        const roundedTs = new Date(
+          Math.floor(ts.getTime() / (5 * 60_000)) * 5 * 60_000
+        );
+        const isDayTrip = isDaytimeWindowIst(roundedTs);
+        await prisma.voltageEvent.upsert({
+          where: {
+            userId_timestamp_peakVoltageV: {
+              userId: params.userId,
+              timestamp: roundedTs,
+              peakVoltageV: 0,
+            },
+          },
+          update: {
+            durationSec,
+            isDaytimeTrip: isDayTrip,
+          },
+          create: {
+            userId: params.userId,
+            timestamp: roundedTs,
+            peakVoltageV: 0,
+            durationSec,
+            eventType: "power_cut",
+            isDaytimeTrip: isDayTrip,
+            estimatedLostKwh: isDayTrip
+              ? Number(Math.max(0.12, (durationSec / 3600) * 2.0).toFixed(2))
+              : 0.05,
+            title: translated.title,
+            explanation: translated.explanation,
+            tip: translated.tip,
+            rawCode: msg.match(/F\d+/i)?.[0] || code || "F35",
+            rawDetails: msg || undefined,
+            source: "deye",
+          },
+        });
+      } else if (/F33|F34|F41|F29|F56|G01|O\s*verVolt|Over\s*Volt/i.test(`${code} ${msg}`)) {
         const roundedTs = new Date(
           Math.floor(ts.getTime() / (5 * 60_000)) * 5 * 60_000
         );
@@ -2086,6 +2175,8 @@ export async function syncDeyeData(
         powerW: live.powerW,
         warningV: config.voltageWarning,
         thresholdV: config.voltageThreshold,
+        latitude: config.latitude,
+        longitude: config.longitude,
         source: "deye",
       }),
     ]);
@@ -3028,7 +3119,11 @@ export async function fetchLiveDeyeTelemetry(
         );
       }
 
-      if (live.gridVoltageV >= config.voltageWarning) {
+      if (
+        live.gridVoltageV >= config.voltageWarning ||
+        live.gridVoltageV > 253 ||
+        (live.gridVoltageV <= 15 && live.powerW <= 30)
+      ) {
         dbUpdates.push(
           detectAndStoreVoltageEvent({
             userId,
@@ -3037,6 +3132,8 @@ export async function fetchLiveDeyeTelemetry(
             powerW: live.powerW,
             warningV: config.voltageWarning,
             thresholdV: config.voltageThreshold,
+            latitude: config.latitude,
+            longitude: config.longitude,
             source: "deye",
           })
         );
