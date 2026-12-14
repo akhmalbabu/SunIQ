@@ -1,0 +1,744 @@
+import { prisma } from "./prisma";
+import { recoverPastDateTelemetryAndAlerts } from "./deye-service";
+import { classifyVoltage } from "./error-translator";
+import { getWeatherAndSolarForecast } from "./weather-service";
+import { buildCombinedIntradaySeries } from "./telemetry-merge";
+import { calculateKsebBillingAndRoi } from "./billing-service";
+import { buildSmartAdvisorCards } from "./ai-advisor";
+import {
+  formatIstDateFull,
+  formatIstDateTime12h,
+  formatIstTime12h,
+  getBillingCycleWindow,
+  getIstDayBounds,
+  getIstParts,
+  shiftIstDate,
+} from "./time";
+
+function synthesizePredictedWattsForMinute(
+  dayPredictedKwh: number,
+  hour24: number,
+  minute: number
+): number {
+  const m = hour24 * 60 + minute;
+  if (m < 370 || m > 1090 || dayPredictedKwh <= 0) return 0;
+  const phase = ((m - 370) / 720) * Math.PI;
+  // Integral of sin^1.35 over 12h is ~0.52 * 12h = 6.24h
+  const peakW = (dayPredictedKwh * 1000) / 6.24;
+  return Math.round(peakW * Math.pow(Math.sin(phase), 1.35));
+}
+
+const recoveredPastDates = new Set<string>();
+
+function sanitizeRawJson(raw?: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed.stationLatest && typeof parsed.stationLatest === "object") {
+      parsed.stationLatest = Object.fromEntries(
+        Object.entries(parsed.stationLatest as Record<string, unknown>).filter(
+          ([k]) => !/battery|soc|chargePower|dischargePower/i.test(k)
+        )
+      );
+    }
+    if (Array.isArray(parsed.deviceDataList)) {
+      parsed.deviceDataList = (
+        parsed.deviceDataList as Array<Record<string, unknown>>
+      ).filter((item) => {
+        const k = String(item.key ?? item.name ?? "");
+        return !/battery|soc|bms|charge|discharge/i.test(k);
+      });
+    }
+    return JSON.stringify(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export async function getCompleteDashboardSnapshot(options: {
+  userId: string;
+  date?: string | null;
+  forceWeatherRefresh?: boolean;
+}) {
+  const { userId } = options;
+  const config = await prisma.plantConfig.upsert({
+    where: { userId },
+    update: {},
+    create: { userId },
+  });
+
+  const ist = getIstParts();
+  const todayIst = ist.dateStr;
+
+  const requestedDate =
+    options?.date && /^\d{4}-\d{2}-\d{2}$/.test(options.date) && options.date <= todayIst
+      ? options.date
+      : todayIst;
+
+  const isToday = requestedDate === todayIst;
+  const selectedMonthPrefix = requestedDate.slice(0, 7); // YYYY-MM
+  const selectedYearPrefix = requestedDate.slice(0, 4); // YYYY
+
+  const { startUtc: selectedStartUtc, endUtc: selectedEndUtc } =
+    getIstDayBounds(requestedDate);
+  const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(todayIst);
+  const cycleWindow = getBillingCycleWindow(config.billingResetDay);
+
+  // First load weather, latest reading, 1-minute live logs, summaries, and selected day's readings
+  const [
+    weather,
+    initialSelectedReadings,
+    initialSelectedLogs,
+    initialTodayReadings,
+    initialTodayLogs,
+    latestReading,
+    latestTodayLog,
+    selectedYearDaily,
+    selectedMonthSummaryRow,
+    selectedYearSummaryRow,
+    allLifetimeDailyAgg,
+    allLifetimeYearlyAgg,
+    totalSyncedDaysCount,
+    voltageEvents,
+    unreadAlertCount,
+    calibration,
+  ] = await Promise.all([
+    getWeatherAndSolarForecast({ userId, forceRefresh: options.forceWeatherRefresh }),
+    prisma.telemetryReading.findMany({
+      where: {
+        userId,
+        timestamp: { gte: selectedStartUtc, lte: selectedEndUtc },
+      },
+      orderBy: { timestamp: "asc" },
+    }),
+    prisma.telemetryLog.findMany({
+      where: { userId, dateStr: requestedDate },
+      orderBy: { minuteKey: "asc" },
+    }),
+    isToday
+      ? Promise.resolve([])
+      : prisma.telemetryReading.findMany({
+          where: {
+            userId,
+            timestamp: { gte: todayStartUtc, lte: todayEndUtc },
+          },
+          orderBy: { timestamp: "asc" },
+        }),
+    isToday
+      ? Promise.resolve([])
+      : prisma.telemetryLog.findMany({
+          where: { userId, dateStr: todayIst },
+          orderBy: { minuteKey: "asc" },
+        }),
+    prisma.telemetryReading.findFirst({
+      where: { userId },
+      orderBy: { timestamp: "desc" },
+    }),
+    prisma.telemetryLog.findFirst({
+      where: { userId },
+      orderBy: [{ dateStr: "desc" }, { minuteKey: "desc" }],
+    }),
+    prisma.dailySummary.findMany({
+      where: { userId, date: { startsWith: selectedYearPrefix } },
+      orderBy: { date: "asc" },
+    }),
+    prisma.monthlySummary.findUnique({
+      where: { userId_yearMonth: { userId, yearMonth: selectedMonthPrefix } },
+    }),
+    prisma.yearlySummary.findUnique({
+      where: { userId_year: { userId, year: selectedYearPrefix } },
+    }),
+    prisma.dailySummary.aggregate({
+      where: { userId },
+      _sum: { generationKwh: true, savingsInr: true },
+    }),
+    prisma.yearlySummary.aggregate({
+      where: { userId },
+      _sum: { generationKwh: true, savingsInr: true },
+    }),
+    prisma.dailySummary.count({ where: { userId } }),
+    prisma.voltageEvent.findMany({
+      where: {
+        userId,
+        timestamp: { gte: new Date(Date.now() - 35 * 86_400_000) },
+      },
+      orderBy: { timestamp: "desc" },
+      take: 200,
+    }),
+    prisma.inverterAlert.count({
+      where: { userId, isRead: false },
+    }),
+    prisma.billingCalibration.findUnique({
+      where: { userId_cycleStart: { userId, cycleStart: cycleWindow.cycleStart } },
+    }),
+  ]);
+
+  let selectedReadings = initialSelectedReadings;
+  const selectedLogs = initialSelectedLogs;
+  let todayReadings = initialTodayReadings;
+  let todayLogs = initialTodayLogs;
+  let allRecentVoltageEvents = voltageEvents;
+  let selectedDaySummary = selectedYearDaily.find((d) => d.date === requestedDate);
+
+  const canFetchDeye = Boolean(config.deyeAccessToken || config.stationId);
+  const recoveryKey = `${userId}:${requestedDate}`;
+  const needsPastRecovery =
+    !isToday &&
+    canFetchDeye &&
+    !recoveredPastDates.has(recoveryKey) &&
+    (selectedReadings.length < 4 ||
+      selectedReadings.every((r) => r.pv1VoltageV === 0 && r.gridCurrentA === 0));
+
+  // On-demand intraday history + voltage spike + Deye alert recovery for past dates
+  if (needsPastRecovery) {
+    const recovered = await recoverPastDateTelemetryAndAlerts(userId, requestedDate);
+    if (recovered.success) {
+      recoveredPastDates.add(recoveryKey);
+    }
+    const [freshReadings, freshDay, freshEvents] = await Promise.all([
+      prisma.telemetryReading.findMany({
+        where: { userId, timestamp: { gte: selectedStartUtc, lte: selectedEndUtc } },
+        orderBy: { timestamp: "asc" },
+      }),
+      prisma.dailySummary.findUnique({ where: { userId_date: { userId, date: requestedDate } } }),
+      prisma.voltageEvent.findMany({
+        where: {
+          userId,
+          timestamp: { gte: new Date(Date.now() - 35 * 86_400_000) },
+        },
+        orderBy: { timestamp: "desc" },
+        take: 200,
+      }),
+    ]);
+    selectedReadings = freshReadings;
+    if (freshDay) selectedDaySummary = freshDay;
+    allRecentVoltageEvents = freshEvents;
+  }
+
+  if (isToday) {
+    todayReadings = selectedReadings;
+    todayLogs = selectedLogs;
+  }
+
+  const monthSummaries = selectedYearDaily.filter((d) =>
+    d.date.startsWith(selectedMonthPrefix)
+  );
+
+  // Cycle summaries for KSEB 3rd-of-month billing (always active cycle)
+  const cycleSummaries = await prisma.dailySummary.findMany({
+    where: {
+      userId,
+      date: { gte: cycleWindow.cycleStart, lte: todayIst },
+    },
+    orderBy: { date: "asc" },
+  });
+
+  // Live Real-Time Electrical Telemetry (prefer freshest between 1-min TelemetryLog and TelemetryReading)
+  const useFreshLog =
+    Boolean(latestTodayLog) &&
+    (!latestReading ||
+      latestTodayLog!.timestamp.getTime() >= latestReading.timestamp.getTime());
+  const hasLiveReading = Boolean(latestReading || latestTodayLog);
+  const livePowerW = useFreshLog
+    ? latestTodayLog!.generationPowerW
+    : latestReading?.powerW ?? 0;
+  const liveGridVoltageV = hasLiveReading
+    ? Number(
+        (useFreshLog
+          ? latestTodayLog!.gridVoltageV
+          : latestReading!.gridVoltageV
+        ).toFixed(1)
+      )
+    : 0;
+  const liveGridCurrentA = Number(
+    (useFreshLog ? latestTodayLog!.gridCurrentA : latestReading?.gridCurrentA ?? 0).toFixed(
+      2
+    )
+  );
+  const liveDcVoltageV = Number(
+    (useFreshLog ? latestTodayLog!.dcVoltageV : latestReading?.dcVoltageV ?? 0).toFixed(1)
+  );
+  const liveDcCurrentA = Number(
+    (useFreshLog ? latestTodayLog!.dcCurrentA : latestReading?.dcCurrentA ?? 0).toFixed(2)
+  );
+  const liveAcVoltageV = hasLiveReading
+    ? Number((latestReading?.acVoltageV ?? liveGridVoltageV).toFixed(1))
+    : 0;
+  const liveAcCurrentA = Number((latestReading?.acCurrentA ?? liveGridCurrentA).toFixed(2));
+
+  const todayPeakDcV = Math.max(
+    ...todayReadings.map((r) => r.dcVoltageV),
+    ...todayLogs.map((l) => l.dcVoltageV),
+    0
+  );
+  const todayPeakDcA = Math.max(
+    ...todayReadings.map((r) => r.dcCurrentA),
+    ...todayLogs.map((l) => l.dcCurrentA),
+    0
+  );
+  const todayPeakAcA = Math.max(...todayReadings.map((r) => r.acCurrentA), liveAcCurrentA, 0);
+  const livePeakPowerW = Math.max(
+    ...todayReadings.map((r) => r.powerW),
+    ...todayLogs.map((l) => l.generationPowerW),
+    livePowerW
+  );
+  const todayPeakVoltageV = Math.max(
+    ...todayReadings.map((r) => r.gridVoltageV),
+    ...todayLogs.map((l) => l.gridVoltageV),
+    liveGridVoltageV
+  );
+
+  // Selected Day Core Output & Prediction
+  const selectedDayReadingKwh = Math.max(
+    ...selectedReadings.map((r) => r.dayEnergyKwh),
+    ...selectedLogs.map((l) => l.todayKwh),
+    0
+  );
+  const dayEnergyKwh = Number(
+    Math.max(
+      selectedDaySummary?.generationKwh ?? 0,
+      isToday ? (useFreshLog ? latestTodayLog!.todayKwh : latestReading?.dayEnergyKwh ?? 0) : selectedDayReadingKwh
+    ).toFixed(2)
+  );
+  const selectedDayPeakPowerW = Math.max(
+    ...selectedReadings.map((r) => r.powerW),
+    ...selectedLogs.map((l) => l.generationPowerW),
+    selectedDaySummary?.peakPowerW ?? 0
+  );
+
+  const weatherCardForSelected =
+    weather.forecast7Days.find((d) => d.date === requestedDate) ??
+    weather.pastDaysSummary.find((d) => d.date === requestedDate);
+
+  const selectedDayPredictedKwh = Number(
+    (
+      weatherCardForSelected?.predictedKwh ??
+      (selectedDaySummary?.predictedKwh && selectedDaySummary.predictedKwh > 0
+        ? selectedDaySummary.predictedKwh
+        : config.capacityKw * 4.5 * weather.efficiencyCalFactor)
+    ).toFixed(2)
+  );
+
+  const selectedDayAvgCloudPct =
+    weatherCardForSelected?.avgCloudCoverPct ??
+    selectedDaySummary?.avgCloudCoverPct ??
+    22;
+  const selectedDayPeakWindow12h =
+    weatherCardForSelected?.peakWindow12h ?? "10:00 AM – 03:00 PM";
+
+  // Production Summary for selected date's Month & Year
+  const dailyMonthGen = monthSummaries.reduce((s, d) => s + d.generationKwh, 0);
+  const thisMonthProductionKwh = Number(
+    Math.max(dailyMonthGen, selectedMonthSummaryRow?.generationKwh ?? 0).toFixed(1)
+  );
+
+  const dailyYearGen = selectedYearDaily.reduce((s, d) => s + d.generationKwh, 0);
+  const thisYearProductionKwh = Number(
+    Math.max(dailyYearGen, selectedYearSummaryRow?.generationKwh ?? 0).toFixed(1)
+  );
+
+  const [yNum, mNum] = selectedMonthPrefix.split("-").map(Number);
+  const daysInMonth = new Date(Date.UTC(yNum, mNum, 0)).getUTCDate();
+  const isSelectedCurrentMonth = selectedMonthPrefix === todayIst.slice(0, 7);
+
+  const forecastMap = new Map(weather.forecast7Days.map((f) => [f.date, f.predictedKwh]));
+  const avgForecastDaily =
+    weather.forecast7Days.length > 0
+      ? weather.forecast7Days.reduce((s, f) => s + f.predictedKwh, 0) /
+        weather.forecast7Days.length
+      : config.capacityKw * 4.5;
+
+  let thisMonthPredictedKwh = 0;
+  let elapsedMonthDays = daysInMonth;
+
+  if (isSelectedCurrentMonth) {
+    elapsedMonthDays = monthSummaries.filter((d) => d.date < todayIst).length;
+    let remainingMonthPredicted = 0;
+    for (let d = ist.day; d <= daysInMonth; d++) {
+      const dStr = `${selectedMonthPrefix}-${String(d).padStart(2, "0")}`;
+      remainingMonthPredicted += forecastMap.get(dStr) ?? avgForecastDaily;
+    }
+    const pastElapsedMonthKwh = monthSummaries
+      .filter((d) => d.date < todayIst)
+      .reduce((s, d) => s + d.generationKwh, 0);
+    thisMonthPredictedKwh = Number(
+      (pastElapsedMonthKwh + remainingMonthPredicted).toFixed(1)
+    );
+  } else {
+    const sumPredicted = monthSummaries.reduce(
+      (s, d) => s + (d.predictedKwh > 0 ? d.predictedKwh : avgForecastDaily),
+      0
+    );
+    thisMonthPredictedKwh = Number(
+      (sumPredicted > 0 ? sumPredicted : daysInMonth * avgForecastDaily).toFixed(1)
+    );
+  }
+
+  // Money Saved Summary (Selected Day, Selected Month, Selected Year, All-Time Total anchored by lifetimeTotalKwh)
+  const effectiveUnitValue = config.importTariffInr * 0.4 + config.exportTariffInr * 0.6;
+  const todaySavedInr = Math.round(
+    selectedDaySummary?.savingsInr ?? dayEnergyKwh * effectiveUnitValue
+  );
+  const dailyMonthSaved = monthSummaries.reduce((s, d) => s + d.savingsInr, 0);
+  const thisMonthSavedInr = Math.round(
+    Math.max(dailyMonthSaved, selectedMonthSummaryRow?.savingsInr ?? 0)
+  );
+  const dailyYearSaved = selectedYearDaily.reduce((s, d) => s + d.savingsInr, 0);
+  const thisYearSavedInr = Math.round(
+    Math.max(dailyYearSaved, selectedYearSummaryRow?.savingsInr ?? 0)
+  );
+
+  const lifetimeAnchorKwh = Math.max(
+    config.lifetimeTotalKwh,
+    latestReading?.totalEnergyKwh ?? 0,
+    allLifetimeYearlyAgg._sum.generationKwh ?? 0,
+    allLifetimeDailyAgg._sum.generationKwh ?? 0
+  );
+  const totalSavedInr = Math.round(
+    Math.max(
+      allLifetimeYearlyAgg._sum.savingsInr ?? 0,
+      allLifetimeDailyAgg._sum.savingsInr ?? 0,
+      lifetimeAnchorKwh * effectiveUnitValue,
+      thisYearSavedInr
+    )
+  );
+
+  // Build Combined Main Chart series (baseline 5-min history + 1-min TelemetryLog overrides)
+  const hourlyForSelected = weather.hourlyByDateMap?.[requestedDate] ?? [];
+  const chartSeries = buildCombinedIntradaySeries({
+    readings: selectedReadings,
+    logs: selectedLogs,
+    hourlyForSelected,
+    synthesizeFallbackW: (h, min) =>
+      synthesizePredictedWattsForMinute(selectedDayPredictedKwh, h, min),
+    voltageThresholdV: config.voltageThreshold,
+  });
+
+  // KSEB 3rd-of-month billing + ROI (always current cycle & lifetime)
+  const rawCycleGen = cycleSummaries.reduce((s, d) => s + d.generationKwh, 0);
+  const rawCycleExport = cycleSummaries.reduce((s, d) => s + d.exportKwh, 0);
+  const rawCycleImport = cycleSummaries.reduce((s, d) => s + d.importKwh, 0);
+  const avgDailyConsumption =
+    cycleSummaries.length > 0
+      ? cycleSummaries.reduce((s, d) => s + d.consumptionKwh, 0) / cycleSummaries.length
+      : 14.5;
+
+  let forecastRemainingGen = 0;
+  for (let offset = 1; offset <= cycleWindow.daysRemaining; offset++) {
+    const dStr = shiftIstDate(todayIst, offset);
+    forecastRemainingGen += forecastMap.get(dStr) ?? avgForecastDaily;
+  }
+
+  const billing = calculateKsebBillingAndRoi({
+    cycleGenerationKwh: rawCycleGen,
+    cycleExportKwh: calibration ? calibration.ksebExportKwh : rawCycleExport,
+    cycleImportKwh: calibration ? calibration.ksebImportKwh : rawCycleImport,
+    carriedForwardKwh: calibration
+      ? calibration.carriedForwardKwh
+      : config.carriedForwardUnits,
+    importTariffInr: config.importTariffInr,
+    exportTariffInr: config.exportTariffInr,
+    fixedMonthlyChargeInr: config.fixedMonthlyChargeInr,
+    installationCostInr: config.installationCostInr,
+    lifetimeGenerationKwh: lifetimeAnchorKwh,
+    lifetimeSavingsInr: totalSavedInr,
+    forecastRemainingGenerationKwh: forecastRemainingGen,
+    avgDailyConsumptionKwh: avgDailyConsumption,
+    billingResetDay: config.billingResetDay,
+    calibrationNote: calibration?.note ?? null,
+    calibratedAt: calibration?.calibratedAt ?? null,
+  });
+
+  // Over-voltage diagnostics (both Today/7d summary and Selected Date diagnostics)
+  const todayStartIso = getIstDayBounds(todayIst).startUtc.getTime();
+  const selectedStartMs = selectedStartUtc.getTime();
+  const selectedEndMs = selectedEndUtc.getTime();
+  const sevenDaysAgoMs = Date.now() - 7 * 86_400_000;
+  const todaySpikes = allRecentVoltageEvents.filter(
+    (e) =>
+      e.timestamp.getTime() >= todayStartIso &&
+      e.peakVoltageV >= config.voltageThreshold
+  );
+  const selectedDayVoltageEvents = allRecentVoltageEvents.filter(
+    (e) =>
+      e.timestamp.getTime() >= selectedStartMs &&
+      e.timestamp.getTime() <= selectedEndMs
+  );
+  const selectedDaySpikes = selectedDayVoltageEvents.filter(
+    (e) => e.peakVoltageV >= config.voltageThreshold
+  );
+  const selectedDaytimeTripsCount = selectedDayVoltageEvents.filter(
+    (e) => e.isDaytimeTrip
+  ).length;
+  const selectedDayLostKwh = Number(
+    selectedDayVoltageEvents
+      .reduce((s, e) => s + e.estimatedLostKwh, 0)
+      .toFixed(2)
+  );
+  const selectedPeakVoltageV = Number(
+    Math.max(
+      ...selectedReadings.map((r) => r.gridVoltageV),
+      ...selectedLogs.map((l) => l.gridVoltageV),
+      selectedDaySummary?.peakVoltageV ?? 0,
+      ...selectedDayVoltageEvents.map((e) => e.peakVoltageV),
+      isToday ? liveGridVoltageV : config.voltageNominal
+    ).toFixed(1)
+  );
+
+  const spikes7d = allRecentVoltageEvents.filter(
+    (e) =>
+      e.timestamp.getTime() >= sevenDaysAgoMs &&
+      e.peakVoltageV >= config.voltageThreshold
+  );
+  const daytimeTripsTotal = allRecentVoltageEvents.filter(
+    (e) => e.isDaytimeTrip
+  ).length;
+  const totalLostKwh = Number(
+    allRecentVoltageEvents.reduce((s, e) => s + e.estimatedLostKwh, 0).toFixed(2)
+  );
+
+  // Rain / cleaning days
+  const rainyPastDays = weather.pastDaysSummary.filter(
+    (d) => d.weatherCode >= 61 || d.weatherCode >= 80
+  );
+  const daysSinceRain =
+    rainyPastDays.length > 0
+      ? Math.max(
+          1,
+          Math.round(
+            (Date.now() -
+              new Date(
+                `${rainyPastDays[rainyPastDays.length - 1].date}T12:00:00+05:30`
+              ).getTime()) /
+              86_400_000
+          )
+        )
+      : 16;
+
+  const advisorCards = buildSmartAdvisorCards({
+    livePowerW,
+    liveGridVoltageV,
+    voltageWarningV: config.voltageWarning,
+    voltageThresholdV: config.voltageThreshold,
+    weather,
+    recentPeakVoltageV: todayPeakVoltageV,
+    recentTripCount7d: spikes7d.length,
+    daysSinceLastRainOrClean: daysSinceRain,
+    efficiencyCalFactor: weather.efficiencyCalFactor,
+  });
+
+  const voltageStatus = classifyVoltage(
+    liveGridVoltageV,
+    config.voltageWarning,
+    config.voltageThreshold
+  );
+
+  const isGenerating = livePowerW >= 25;
+  const isDaytime = ist.hour >= 6 && ist.hour < 18;
+
+  const liveExportPowerW = Math.max(
+    0,
+    Math.round(useFreshLog ? latestTodayLog!.gridPowerW : latestReading?.exportPowerW ?? 0)
+  );
+  const liveImportPowerW = Math.max(
+    0,
+    Math.round(useFreshLog ? latestTodayLog!.purchasePowerW : latestReading?.importPowerW ?? 0)
+  );
+  const rawConsumptionW = Math.max(
+    0,
+    Math.round(
+      useFreshLog ? latestTodayLog!.consumptionPowerW : latestReading?.consumptionPowerW ?? 0
+    )
+  );
+  const liveConsumptionPowerW =
+    rawConsumptionW > 0
+      ? rawConsumptionW
+      : Math.max(0, Math.round(livePowerW - liveExportPowerW + liveImportPowerW));
+
+  const co2AvoidedKg = Number((lifetimeAnchorKwh * 0.82).toFixed(1));
+  const treesPlanted = Math.round((lifetimeAnchorKwh * 0.82) / 21.77);
+  const coalSavedKg = Number((lifetimeAnchorKwh * 0.4).toFixed(1));
+
+  const selectedDateLabel = isToday
+    ? `Today, ${formatIstDateFull(requestedDate)}`
+    : formatIstDateFull(requestedDate);
+
+  const liveTimestamp = useFreshLog
+    ? latestTodayLog!.timestamp
+    : latestReading?.timestamp ?? null;
+
+  return {
+    powerFlow: {
+      generationPowerW: Math.round(livePowerW),
+      consumptionPowerW: liveConsumptionPowerW,
+      exportPowerW: liveExportPowerW,
+      importPowerW: liveImportPowerW,
+      lastUpdated12h: liveTimestamp ? formatIstTime12h(liveTimestamp) : "--:--",
+    },
+    environmental: {
+      lifetimeTotalKwh: Number(lifetimeAnchorKwh.toFixed(1)),
+      co2AvoidedKg,
+      treesPlanted,
+      coalSavedKg,
+    },
+    navigation: {
+      selectedDate: requestedDate,
+      todayDate: todayIst,
+      isToday,
+      selectedDateLabel,
+      plantStartDate: config.plantStartDate,
+      totalSyncedDays: totalSyncedDaysCount,
+    },
+    config: {
+      plantName: config.plantName,
+      capacityKw: config.capacityKw,
+      deyeConnected: Boolean(config.deyeAccessToken && config.stationId),
+      latitude: config.latitude,
+      longitude: config.longitude,
+      panelTilt: config.panelTilt,
+      panelAzimuth: config.panelAzimuth,
+      efficiencyCalFactor: weather.efficiencyCalFactor,
+      voltageNominal: config.voltageNominal,
+      voltageWarning: config.voltageWarning,
+      voltageThreshold: config.voltageThreshold,
+      billingResetDay: config.billingResetDay,
+      importTariffInr: config.importTariffInr,
+      exportTariffInr: config.exportTariffInr,
+      fixedMonthlyChargeInr: config.fixedMonthlyChargeInr,
+      carriedForwardUnits: config.carriedForwardUnits,
+      installationCostInr: config.installationCostInr,
+      stationId: config.stationId,
+      inverterSn: config.inverterSn,
+      loggerSn: config.loggerSn,
+      plantStartDate: config.plantStartDate,
+      lifetimeTotalKwh: lifetimeAnchorKwh,
+      deyeLastError: config.deyeLastError,
+      lastSyncedLabel: config.lastSyncedAt
+        ? formatIstDateTime12h(config.lastSyncedAt)
+        : "Awaiting Sync",
+    },
+    unreadAlertCount,
+    overview: {
+      row1: {
+        livePowerW,
+        liveStatus: isGenerating
+          ? "Generating"
+          : hasLiveReading
+          ? isDaytime
+            ? "Low Light"
+            : "Standby"
+          : "Awaiting Sync",
+        hasLiveReading,
+        isGenerating,
+        dayEnergyKwh,
+        todayPeakPowerW: selectedDayPeakPowerW,
+        livePeakPowerW,
+        todayPredictedKwh: selectedDayPredictedKwh,
+        todayAvgCloudCoverPct: selectedDayAvgCloudPct,
+        todayPeakWindow12h: selectedDayPeakWindow12h,
+      },
+      row2: {
+        gridVoltageV: liveGridVoltageV,
+        gridCurrentA: liveGridCurrentA,
+        voltageStatus,
+        todayPeakVoltageV,
+        dcVoltageV: liveDcVoltageV,
+        dcCurrentA: liveDcCurrentA,
+        todayPeakDcV,
+        todayPeakDcA,
+        acVoltageV: liveAcVoltageV,
+        acCurrentA: liveAcCurrentA,
+        todayPeakAcA,
+      },
+      row3: {
+        thisMonthProductionKwh,
+        thisMonthPredictedKwh,
+        thisYearProductionKwh,
+        selectedMonthLabel: selectedMonthPrefix,
+        selectedYearLabel: selectedYearPrefix,
+        elapsedMonthDays,
+        daysInMonth,
+      },
+      chartSeries,
+      row5: {
+        todaySavedInr,
+        dayEnergyKwh,
+        thisMonthSavedInr,
+        thisYearSavedInr,
+        totalSavedInr,
+        lifetimeAnchorKwh,
+      },
+      technicalDetails: {
+        pv1VoltageV: latestReading?.pv1VoltageV ?? 0,
+        pv1CurrentA: latestReading?.pv1CurrentA ?? 0,
+        pv2VoltageV: latestReading?.pv2VoltageV ?? 0,
+        pv2CurrentA: latestReading?.pv2CurrentA ?? 0,
+        efficiencyPct: latestReading?.efficiencyPct ?? 0,
+        inverterTempC: latestReading?.inverterTempC ?? 28,
+        gridFrequencyHz: latestReading?.gridFrequencyHz ?? 50.0,
+        loggerSignalPct: latestReading?.loggerSignalPct ?? 94,
+        lastReadingTime12h: latestReading
+          ? formatIstTime12h(latestReading.timestamp)
+          : "--:--",
+        rawJson: sanitizeRawJson(latestReading?.rawJson),
+      },
+    },
+    weather,
+    advisorCards,
+    overVoltage: {
+      liveGridVoltageV,
+      voltageStatus,
+      selectedDate: requestedDate,
+      selectedPeakVoltageV,
+      selectedSpikeCount: selectedDaySpikes.length,
+      selectedDaytimeTripsCount,
+      selectedDayLostKwh,
+      todayPeakVoltageV: Number(todayPeakVoltageV.toFixed(1)),
+      todaySpikeCount: todaySpikes.length,
+      spikeCount7d: spikes7d.length,
+      daytimeTripsTotal,
+      totalLostKwh,
+      selectedDayEvents: selectedDayVoltageEvents.map((e) => ({
+        id: e.id,
+        timestampIso: e.timestamp.toISOString(),
+        dateStr: getIstParts(e.timestamp).dateStr,
+        timeLabel12h: formatIstDateTime12h(e.timestamp),
+        peakVoltageV: e.peakVoltageV,
+        durationSec: e.durationSec,
+        durationLabel:
+          e.durationSec >= 60
+            ? `${Math.round(e.durationSec / 60)} min`
+            : `${e.durationSec} sec`,
+        eventType: e.eventType,
+        isDaytimeTrip: e.isDaytimeTrip,
+        estimatedLostKwh: e.estimatedLostKwh,
+        title: e.title,
+        explanation: e.explanation,
+        tip: e.tip,
+        rawCode: e.rawCode,
+        rawDetails: e.rawDetails,
+      })),
+      events: allRecentVoltageEvents.map((e) => ({
+        id: e.id,
+        timestampIso: e.timestamp.toISOString(),
+        dateStr: getIstParts(e.timestamp).dateStr,
+        timeLabel12h: formatIstDateTime12h(e.timestamp),
+        peakVoltageV: e.peakVoltageV,
+        durationSec: e.durationSec,
+        durationLabel:
+          e.durationSec >= 60
+            ? `${Math.round(e.durationSec / 60)} min`
+            : `${e.durationSec} sec`,
+        eventType: e.eventType,
+        isDaytimeTrip: e.isDaytimeTrip,
+        estimatedLostKwh: e.estimatedLostKwh,
+        title: e.title,
+        explanation: e.explanation,
+        tip: e.tip,
+        rawCode: e.rawCode,
+        rawDetails: e.rawDetails,
+      })),
+    },
+    billing,
+  };
+}

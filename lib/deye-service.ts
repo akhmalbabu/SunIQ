@@ -1,0 +1,2777 @@
+import crypto from "crypto";
+import { prisma } from "./prisma";
+import {
+  classifyVoltage,
+  translateDeyeError,
+  translateVoltageSpike,
+  VoltageClassification,
+} from "./error-translator";
+import {
+  formatHourMinute12h,
+  formatIstDateTime12h,
+  formatIstTime12h,
+  getIstParts,
+  isDaytimeWindowIst,
+  makeIstDate,
+  shiftIstDate,
+} from "./time";
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    return (
+      process.env.DEYE_BASE_URL?.trim().replace(/\/+$/, "") ||
+      "https://india-developer.deyecloud.com/v1.0"
+    );
+  }
+  if (trimmed.endsWith("/v1.0")) return trimmed;
+  return `${trimmed}/v1.0`;
+}
+
+function resolveDeyeCredentials(config: {
+  deyeBaseUrl?: string | null;
+  deyeAppId?: string | null;
+  deyeAppSecret?: string | null;
+}) {
+  return {
+    baseUrl: normalizeBaseUrl(
+      config.deyeBaseUrl?.trim() || "https://india-developer.deyecloud.com/v1.0"
+    ),
+    appId: (config.deyeAppId?.trim() || "").trim(),
+    appSecret: (config.deyeAppSecret?.trim() || "").trim(),
+  };
+}
+
+export function cleanAccessToken(rawToken?: string | null): string {
+  if (!rawToken) return "";
+  return rawToken.replace(/^(Bearer\s+)+/i, "").trim();
+}
+
+export function sha256LowerHex(input: string): string {
+  return crypto.createHash("sha256").update(input, "utf8").digest("hex").toLowerCase();
+}
+
+function parseAccountIdentifier(account: string):
+  | { kind: "email"; email: string }
+  | { kind: "mobile"; mobile: string; countryCode: "91" } {
+  const trimmed = account.trim();
+  if (trimmed.includes("@")) {
+    return { kind: "email", email: trimmed };
+  }
+  let digits = trimmed.replace(/[^\d]/g, "");
+  if (digits.length === 12 && digits.startsWith("91")) {
+    digits = digits.slice(2);
+  } else if (digits.length === 11 && digits.startsWith("0")) {
+    digits = digits.slice(1);
+  }
+  return { kind: "mobile", mobile: digits, countryCode: "91" };
+}
+
+function isDeyeSuccess(json: Record<string, unknown>): boolean {
+  if (json.success === true) return true;
+  if (json.code === 0 || json.code === "0" || json.code === 200 || json.code === "200") {
+    return true;
+  }
+  return false;
+}
+
+async function postDeyeJson(
+  url: string,
+  body: Record<string, unknown>,
+  accessToken?: string
+): Promise<{ ok: boolean; status: number; json: Record<string, unknown>; rawText: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    const cleaned = cleanAccessToken(accessToken);
+    if (cleaned) {
+      headers.Authorization = `Bearer ${cleaned}`;
+    }
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+      cache: "no-store",
+    });
+
+    const rawText = await res.text();
+    let json: Record<string, unknown> = {};
+    try {
+      json = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      json = { msg: rawText };
+    }
+
+    return { ok: res.ok, status: res.status, json, rawText };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface DeyeLoginParams {
+  baseUrl?: string;
+  appId?: string;
+  appSecret?: string;
+  account: string;
+  password: string; // raw plaintext password from user input
+}
+
+export interface DeyeSyncResult {
+  success: boolean;
+  message: string;
+  translatedError?: ReturnType<typeof translateDeyeError>;
+  stationId?: string | null;
+  inverterSn?: string | null;
+  plantStartDate?: string | null;
+  lifetimeTotalKwh?: number;
+  syncedPoints?: number;
+  syncedDays?: number;
+  syncedMonths?: number;
+  syncedYears?: number;
+  syncedAlerts?: number;
+}
+
+async function authenticateWithDeye(params: {
+  baseUrl: string;
+  appId: string;
+  appSecret: string;
+  account: string;
+  passwordHash: string;
+}): Promise<{
+  ok: boolean;
+  token?: string;
+  expiresAt?: Date;
+  errorCode?: string;
+  errorMsg?: string;
+}> {
+  const base = normalizeBaseUrl(params.baseUrl);
+  const url = `${base}/account/token?appId=${encodeURIComponent(params.appId.trim())}`;
+  const ident = parseAccountIdentifier(params.account);
+
+  // Swagger 2.0 body: omit companyId, include countryCode: "91" for Indian mobile
+  const body: Record<string, unknown> =
+    ident.kind === "email"
+      ? {
+          appSecret: params.appSecret.trim(),
+          email: ident.email,
+          password: params.passwordHash,
+        }
+      : {
+          appSecret: params.appSecret.trim(),
+          mobile: ident.mobile,
+          countryCode: ident.countryCode,
+          password: params.passwordHash,
+        };
+
+  try {
+    const resp = await postDeyeJson(url, body);
+    const dataObj =
+      (resp.json.data as Record<string, unknown> | undefined) ?? resp.json;
+
+    const rawToken =
+      (resp.json.accessToken as string | undefined) ??
+      (dataObj?.accessToken as string | undefined) ??
+      (resp.json.token as string | undefined) ??
+      (dataObj?.token as string | undefined);
+
+    if (resp.ok && isDeyeSuccess(resp.json) && rawToken) {
+      const cleaned = cleanAccessToken(rawToken);
+      const expiresInSec = Number(
+        resp.json.expiresIn ?? dataObj?.expiresIn ?? 60 * 60 * 24 * 7
+      );
+      const expiresAt = new Date(
+        Date.now() + Math.max(300, expiresInSec - 120) * 1000
+      );
+      return { ok: true, token: cleaned, expiresAt };
+    }
+
+    return {
+      ok: false,
+      errorCode: String(resp.json.code ?? resp.status),
+      errorMsg: String(resp.json.msg ?? resp.json.message ?? resp.rawText ?? "Auth failed"),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: "NETWORK_ERROR",
+      errorMsg: err instanceof Error ? err.message : "Network error connecting to Deye Cloud",
+    };
+  }
+}
+
+async function ensureValidDeyeToken(userId: string) {
+  const config = await prisma.plantConfig.upsert({
+    where: { userId },
+    update: {},
+    create: { userId },
+  });
+
+  if (
+    config.deyeAccessToken &&
+    config.deyeTokenExpiresAt &&
+    config.deyeTokenExpiresAt.getTime() > Date.now() + 5 * 60 * 1000
+  ) {
+    return {
+      ok: true as const,
+      token: cleanAccessToken(config.deyeAccessToken),
+      config,
+    };
+  }
+
+  if (!config.deyeAccount || !config.deyePasswordHash) {
+    return {
+      ok: false as const,
+      config,
+      error: translateDeyeError("401", "No saved Deye Cloud credentials", "sync"),
+    };
+  }
+
+  const resolved = resolveDeyeCredentials(config);
+  if (!resolved.appId || !resolved.appSecret) {
+    return {
+      ok: false as const,
+      config,
+      error: translateDeyeError("401", "Deye App ID / Secret missing", "sync"),
+    };
+  }
+
+  const auth = await authenticateWithDeye({
+    baseUrl: resolved.baseUrl,
+    appId: resolved.appId,
+    appSecret: resolved.appSecret,
+    account: config.deyeAccount,
+    passwordHash: config.deyePasswordHash,
+  });
+
+  if (!auth.ok || !auth.token) {
+    const translated = translateDeyeError(auth.errorCode, auth.errorMsg, "sync");
+    await prisma.plantConfig.update({
+      where: { userId },
+      data: { deyeLastError: `${translated.title} (${auth.errorCode ?? "ERR"})` },
+    });
+    return { ok: false as const, config, error: translated };
+  }
+
+  const updated = await prisma.plantConfig.update({
+    where: { userId },
+    data: {
+      deyeAccessToken: auth.token,
+      deyeTokenExpiresAt: auth.expiresAt,
+      deyeLastError: null,
+    },
+  });
+
+  return { ok: true as const, token: auth.token, config: updated };
+}
+
+function parseUnixEpochToIstDate(rawEpoch: unknown): string | null {
+  const num = Number(rawEpoch);
+  if (!num || Number.isNaN(num) || num < 1_262_304_000) return null; // before 2010
+  const ms = num > 10_000_000_000 ? num : num * 1000;
+  return getIstParts(new Date(ms)).dateStr;
+}
+
+function extractStationAndDevices(json: Record<string, unknown>) {
+  const stationList =
+    (json.stationList as Array<Record<string, unknown>> | undefined) ??
+    ((json.data as Record<string, unknown> | undefined)?.stationList as
+      | Array<Record<string, unknown>>
+      | undefined) ??
+    (json.list as Array<Record<string, unknown>> | undefined) ??
+    [];
+
+  if (!Array.isArray(stationList) || stationList.length === 0) {
+    return null;
+  }
+
+  const station = stationList[0];
+  const stationId = String(station.id ?? station.stationId ?? "");
+  const devices =
+    (station.deviceListItems as Array<Record<string, unknown>> | undefined) ??
+    (station.deviceList as Array<Record<string, unknown>> | undefined) ??
+    [];
+
+  let inverterSn: string | null = null;
+  let loggerSn: string | null = null;
+
+  for (const dev of devices) {
+    const dtype = String(dev.deviceType ?? "").toUpperCase();
+    const sn = String(dev.deviceSn ?? dev.sn ?? "");
+    if (!sn) continue;
+    if (dtype === "INVERTER" && !inverterSn) {
+      inverterSn = sn;
+    } else if ((dtype === "COLLECTOR" || dtype === "LOGGER" || dtype === "GATEWAY") && !loggerSn) {
+      loggerSn = sn;
+    }
+    if (!loggerSn && dev.collectorSn) {
+      loggerSn = String(dev.collectorSn);
+    }
+  }
+
+  const startDate =
+    parseUnixEpochToIstDate(station.startOperatingTime ?? station.operatingTime ?? station.createTime);
+
+  return {
+    stationId: stationId || null,
+    inverterSn,
+    loggerSn,
+    startDate,
+    stationName: station.name ? String(station.name) : null,
+    installedCapacityKw:
+      station.installedCapacity !== undefined ? Number(station.installedCapacity) : null,
+  };
+}
+
+function buildKeyLookup(dataList: Array<Record<string, unknown>>) {
+  const map = new Map<string, { val: number; unit: string; raw: unknown }>();
+  for (const item of dataList) {
+    const key = String(item.key ?? item.name ?? "").trim();
+    if (!key) continue;
+    const rawVal = item.value ?? item.val;
+    const numVal = Number(rawVal);
+    const unit = String(item.unit ?? "").trim();
+    if (!Number.isNaN(numVal)) {
+      map.set(key.toLowerCase(), { val: numVal, unit, raw: rawVal });
+    }
+  }
+  return map;
+}
+
+function pickMetric(
+  map: Map<string, { val: number; unit: string; raw: unknown }>,
+  candidates: string[],
+  convertKwToW = false
+): number | null {
+  for (const cand of candidates) {
+    const found = map.get(cand.toLowerCase());
+    if (found !== undefined) {
+      let v = found.val;
+      if (convertKwToW && found.unit.toLowerCase() === "kw") {
+        v = v * 1000;
+      }
+      return v;
+    }
+  }
+  return null;
+}
+
+function parseDeyeDeviceTelemetry(
+  deviceJson: Record<string, unknown>,
+  stationJson: Record<string, unknown>
+) {
+  const deviceDataList =
+    (deviceJson.deviceDataList as Array<Record<string, unknown>> | undefined) ??
+    ((deviceJson.data as Record<string, unknown> | undefined)?.deviceDataList as
+      | Array<Record<string, unknown>>
+      | undefined) ??
+    [];
+
+  const rawDataList =
+    (deviceDataList[0]?.dataList as Array<Record<string, unknown>> | undefined) ??
+    (deviceJson.dataList as Array<Record<string, unknown>> | undefined) ??
+    [];
+
+  const map = buildKeyLookup(rawDataList);
+  const stData =
+    (stationJson.data as Record<string, unknown> | undefined) ?? stationJson;
+
+  // Strictly single-phase on-grid PV metrics (no battery fields)
+  const powerFromDevice = pickMetric(
+    map,
+    [
+      "TotalActiveACOutputPower",
+      "TotalACOutputPower",
+      "ActivePower",
+      "ACOutputPower",
+      "InverterOutputPowerL1",
+      "GenerationPower",
+      "OutputPower",
+      "TotalPower",
+      "inv_power",
+      "Pac",
+    ],
+    true
+  );
+  const stationGenPower = Number(stData.generationPower ?? stData.power ?? NaN);
+  const powerW = Math.max(
+    0,
+    Math.round(
+      powerFromDevice ?? (Number.isNaN(stationGenPower) ? 0 : stationGenPower)
+    )
+  );
+
+  const dayEnergyFromDevice = pickMetric(map, [
+    "DailyActiveProduction",
+    "DailyProduction",
+    "DayEnergy",
+    "DailyEnergy",
+    "GenerationValue",
+    "E_day",
+  ]);
+  const dayEnergyKwh = Number(
+    (
+      dayEnergyFromDevice ??
+      (Number.isNaN(Number(stData.dayEnergy ?? stData.generationValue))
+        ? 0
+        : Number(stData.dayEnergy ?? stData.generationValue))
+    ).toFixed(2)
+  );
+
+  const totalEnergyFromDevice = pickMetric(map, [
+    "TotalActiveProduction",
+    "TotalProduction",
+    "Total Generation",
+    "TotalGeneration",
+    "TotalEnergy",
+    "E_total",
+  ]);
+  const totalEnergyKwh = Number(
+    (
+      totalEnergyFromDevice ??
+      (Number.isNaN(Number(stData.generationTotal ?? stData.totalEnergy))
+        ? 0
+        : Number(stData.generationTotal ?? stData.totalEnergy))
+    ).toFixed(2)
+  );
+
+  const gridVoltageV = Number(
+    (
+      pickMetric(map, [
+        "ACVoltageRUA",
+        "ABLineVoltage",
+        "ACVoltageR",
+        "GridVoltageR",
+        "GridVoltageL1",
+        "GridVoltage",
+        "PhaseAVoltage",
+        "Ua",
+        "VacR",
+        "ACVoltage",
+      ]) ?? 232.0
+    ).toFixed(1)
+  );
+
+  const gridCurrentA = Number(
+    (
+      pickMetric(map, [
+        "ACCurrentRUA",
+        "ACCurrentR",
+        "GridCurrentR",
+        "GridCurrentL1",
+        "GridCurrent",
+        "PhaseACurrent",
+        "Ia",
+        "IacR",
+        "ACCurrent",
+      ]) ?? (gridVoltageV > 100 ? powerW / gridVoltageV : 0)
+    ).toFixed(2)
+  );
+
+  const acVoltageV = Number(
+    (
+      pickMetric(map, [
+        "ACOutputVoltageR",
+        "ACVoltageRUA",
+        "ABLineVoltage",
+        "InverterVoltage",
+        "ACVoltageR",
+        "ACVoltage",
+      ]) ?? gridVoltageV
+    ).toFixed(1)
+  );
+
+  const acCurrentA = Number(
+    (
+      pickMetric(map, [
+        "ACOutputCurrentR",
+        "ACCurrentRUA",
+        "InverterCurrent",
+        "ACCurrentR",
+        "ACCurrent",
+      ]) ?? (acVoltageV > 100 ? powerW / acVoltageV : 0)
+    ).toFixed(2)
+  );
+
+  const pv1VoltageV = Number(
+    (
+      pickMetric(map, [
+        "DCVoltagePV1",
+        "DCVoltage1",
+        "PV1Voltage",
+        "Vpv1",
+        "PVVoltage1",
+      ]) ?? 0
+    ).toFixed(1)
+  );
+  const pv1CurrentA = Number(
+    (
+      pickMetric(map, [
+        "DCCurrentPV1",
+        "DCCurrent1",
+        "PV1Current",
+        "Ipv1",
+        "PVCurrent1",
+      ]) ?? 0
+    ).toFixed(2)
+  );
+  const pv2VoltageV = Number(
+    (
+      pickMetric(map, [
+        "DCVoltagePV2",
+        "DCVoltage2",
+        "PV2Voltage",
+        "Vpv2",
+        "PVVoltage2",
+      ]) ?? 0
+    ).toFixed(1)
+  );
+  const pv2CurrentA = Number(
+    (
+      pickMetric(map, [
+        "DCCurrentPV2",
+        "DCCurrent2",
+        "PV2Current",
+        "Ipv2",
+        "PVCurrent2",
+      ]) ?? 0
+    ).toFixed(2)
+  );
+
+  const dcCurrentA = Number((pv1CurrentA + pv2CurrentA).toFixed(2));
+  const activeVoltages = [pv1VoltageV, pv2VoltageV].filter((v) => v > 10);
+  const dcVoltageV = Number(
+    (
+      activeVoltages.length > 0
+        ? activeVoltages.reduce((s, v) => s + v, 0) / activeVoltages.length
+        : pickMetric(map, ["DCVoltage", "PVVoltage"]) ?? 0
+    ).toFixed(1)
+  );
+
+  const dcPowerW = pv1VoltageV * pv1CurrentA + pv2VoltageV * pv2CurrentA;
+  const efficiencyPct =
+    dcPowerW > 50 && powerW > 20
+      ? Number(Math.min(99.2, Math.max(70.0, (powerW / dcPowerW) * 100)).toFixed(1))
+      : powerW > 20
+      ? 96.4
+      : 0;
+
+  const gridFrequencyHz = Number(
+    (
+      pickMetric(map, [
+        "ACOutputFrequencyR",
+        "GridFrequency",
+        "ACFrequency",
+        "Frequency",
+        "Fac",
+      ]) ?? 50.0
+    ).toFixed(2)
+  );
+  const rawTemp = pickMetric(map, [
+    "DCACTemperature",
+    "RadiatorTemp",
+    "InverterTemp",
+    "Temperature",
+    "InnerTemp",
+    "InductorTemperature1",
+  ]);
+  const inverterTempC = Number(
+    (rawTemp !== null && rawTemp > -40 && rawTemp < 130 ? rawTemp : 34.0).toFixed(1)
+  );
+
+  const rawSignal = pickMetric(map, ["SignalStrength", "RSSI", "WifiSignal"]);
+  const loggerSignalPct =
+    rawSignal === null
+      ? 90
+      : rawSignal < 0
+      ? Math.min(100, Math.max(10, Math.round((rawSignal + 100) * 1.6)))
+      : Math.min(100, Math.max(0, Math.round(rawSignal)));
+
+  const wirePower = Number(stData.wirePower ?? 0);
+  const rawGridPower = Number(stData.gridPower ?? stData.exportPower ?? 0);
+  const rawPurchasePower = Number(
+    stData.purchasePower ?? stData.buyPower ?? stData.importPower ?? 0
+  );
+  const exportPowerW =
+    rawGridPower > 0
+      ? Math.round(rawGridPower)
+      : wirePower < 0
+      ? Math.abs(Math.round(wirePower))
+      : 0;
+  const importPowerW =
+    rawPurchasePower > 0
+      ? Math.round(rawPurchasePower)
+      : wirePower > 0
+      ? Math.round(wirePower)
+      : 0;
+  const usePower = Number(stData.consumptionPower ?? stData.usePower ?? 0);
+  const consumptionPowerW =
+    usePower > 0
+      ? Math.round(usePower)
+      : Math.max(0, powerW - exportPowerW + importPowerW);
+
+  const collectionTime = Number(deviceDataList[0]?.collectionTime ?? stData.lastUpdateTime ?? 0);
+  const timestamp =
+    collectionTime > 1_000_000_000
+      ? new Date(collectionTime > 10_000_000_000 ? collectionTime : collectionTime * 1000)
+      : new Date();
+
+  const sanitizedStation = Object.fromEntries(
+    Object.entries(stData).filter(
+      ([k]) => !/battery|soc|chargePower|dischargePower/i.test(k)
+    )
+  );
+  const sanitizedDeviceList = rawDataList
+    .filter((item) => {
+      const k = String(item.key ?? item.name ?? "");
+      return !/battery|soc|bms|charge|discharge/i.test(k);
+    })
+    .slice(0, 60);
+
+  return {
+    timestamp,
+    powerW,
+    dayEnergyKwh,
+    totalEnergyKwh,
+    gridVoltageV,
+    gridCurrentA,
+    gridFrequencyHz,
+    dcVoltageV,
+    dcCurrentA,
+    pv1VoltageV,
+    pv1CurrentA,
+    pv2VoltageV,
+    pv2CurrentA,
+    acVoltageV,
+    acCurrentA,
+    inverterTempC,
+    efficiencyPct,
+    loggerSignalPct,
+    exportPowerW,
+    importPowerW,
+    consumptionPowerW,
+    rawJson: JSON.stringify({
+      stationLatest: sanitizedStation,
+      deviceDataList: sanitizedDeviceList,
+    }),
+  };
+}
+
+function buildDateChunks(startStr: string, endStr: string, maxDays = 30) {
+  const chunks: Array<{ startAt: string; endAt: string }> = [];
+  let cursor = startStr;
+  while (cursor <= endStr) {
+    let chunkEnd = shiftIstDate(cursor, maxDays - 1);
+    if (chunkEnd > endStr) chunkEnd = endStr;
+    chunks.push({ startAt: cursor, endAt: chunkEnd });
+    cursor = shiftIstDate(chunkEnd, 1);
+  }
+  return chunks;
+}
+
+async function detectAndStoreVoltageEvent(params: {
+  userId: string;
+  timestamp: Date;
+  gridVoltageV: number;
+  powerW: number;
+  warningV: number;
+  thresholdV: number;
+  source: string;
+}) {
+  if (params.gridVoltageV < params.warningV) return;
+
+  const isOver = params.gridVoltageV >= params.thresholdV;
+  const isDaytime = isDaytimeWindowIst(params.timestamp);
+  const isTrip = isOver && isDaytime && params.powerW < 80;
+  const eventType = isTrip ? "daytime_trip" : isOver ? "overvoltage" : "warning";
+  const roundedTs = new Date(Math.floor(params.timestamp.getTime() / (5 * 60_000)) * 5 * 60_000);
+  const translated = translateVoltageSpike(
+    params.gridVoltageV,
+    params.thresholdV,
+    params.warningV,
+    isTrip
+  );
+
+  await prisma.voltageEvent.upsert({
+    where: {
+      userId_timestamp_peakVoltageV: {
+        userId: params.userId,
+        timestamp: roundedTs,
+        peakVoltageV: Number(params.gridVoltageV.toFixed(1)),
+      },
+    },
+    update: {},
+    create: {
+      userId: params.userId,
+      timestamp: roundedTs,
+      peakVoltageV: Number(params.gridVoltageV.toFixed(1)),
+      durationSec: isTrip ? 300 : 120,
+      eventType,
+      isDaytimeTrip: isTrip,
+      estimatedLostKwh: isTrip ? 0.28 : isOver ? 0.08 : 0,
+      title: translated.title,
+      explanation: translated.explanation,
+      tip: translated.tip,
+      rawCode: translated.rawCode,
+      rawDetails: translated.rawDetails,
+      source: params.source,
+    },
+  });
+
+  if (isOver) {
+    const externalId = `volt-${roundedTs.toISOString()}`;
+    await prisma.inverterAlert.upsert({
+      where: {
+        userId_externalId: {
+          userId: params.userId,
+          externalId,
+        },
+      },
+      update: {},
+      create: {
+        userId: params.userId,
+        externalId,
+        timestamp: roundedTs,
+        severity: "critical",
+        category: "grid",
+        title: translated.title,
+        explanation: translated.explanation,
+        tip: translated.tip,
+        rawCode: translated.rawCode,
+        rawDetails: translated.rawDetails,
+        source: params.source,
+      },
+    });
+  }
+}
+
+export async function loginAndSyncDeye(
+  userId: string,
+  params: DeyeLoginParams
+): Promise<DeyeSyncResult> {
+  const existing = await prisma.plantConfig.upsert({
+    where: { userId },
+    update: {},
+    create: { userId },
+  });
+
+  const resolved = resolveDeyeCredentials(existing);
+  const baseUrl = normalizeBaseUrl(params.baseUrl?.trim() || resolved.baseUrl);
+  const appId = (params.appId?.trim() || resolved.appId).trim();
+  const appSecret = (params.appSecret?.trim() || resolved.appSecret).trim();
+  const account = params.account.trim();
+  const passwordHash = sha256LowerHex(params.password);
+
+  const auth = await authenticateWithDeye({
+    baseUrl,
+    appId,
+    appSecret,
+    account,
+    passwordHash,
+  });
+
+  if (!auth.ok || !auth.token) {
+    const translated = translateDeyeError(auth.errorCode, auth.errorMsg, "sync");
+    await prisma.plantConfig.update({
+      where: { userId },
+      data: {
+        deyeBaseUrl: baseUrl,
+        deyeAppId: appId,
+        deyeAppSecret: appSecret,
+        deyeLastError: `${translated.title} (${auth.errorCode ?? "ERR"})`,
+      },
+    });
+    return {
+      success: false,
+      message: translated.title,
+      translatedError: translated,
+    };
+  }
+
+  // Discover station & inverter
+  const stationResp = await postDeyeJson(
+    `${baseUrl}/station/listWithDevice`,
+    { page: 1, size: 20 },
+    auth.token
+  );
+  const discovered = extractStationAndDevices(stationResp.json);
+
+  // Clean ONLY this user's records if their linked Deye account changed
+  if (existing.deyeAccount && existing.deyeAccount !== account) {
+    await prisma.telemetryReading.deleteMany({ where: { userId } });
+    await prisma.telemetryLog.deleteMany({ where: { userId } });
+    await prisma.dailySummary.deleteMany({ where: { userId } });
+    await prisma.monthlySummary.deleteMany({ where: { userId } });
+    await prisma.yearlySummary.deleteMany({ where: { userId } });
+    await prisma.voltageEvent.deleteMany({ where: { userId } });
+    await prisma.inverterAlert.deleteMany({ where: { userId } });
+  } else {
+    await prisma.telemetryReading.deleteMany({ where: { userId, source: "mock" } });
+    await prisma.dailySummary.deleteMany({ where: { userId, source: "mock" } });
+    await prisma.monthlySummary.deleteMany({ where: { userId, source: "mock" } });
+    await prisma.yearlySummary.deleteMany({ where: { userId, source: "mock" } });
+    await prisma.voltageEvent.deleteMany({ where: { userId, source: "mock" } });
+    await prisma.inverterAlert.deleteMany({ where: { userId, source: "mock" } });
+  }
+
+  await prisma.plantConfig.update({
+    where: { userId },
+    data: {
+      useMockData: false,
+      deyeBaseUrl: baseUrl,
+      deyeAppId: appId,
+      deyeAppSecret: appSecret,
+      deyeAccount: account,
+      deyePasswordHash: passwordHash,
+      deyeAccessToken: auth.token,
+      deyeTokenExpiresAt: auth.expiresAt,
+      deyeLastError: null,
+      stationId: discovered?.stationId ?? existing.stationId,
+      inverterSn: discovered?.inverterSn ?? existing.inverterSn,
+      loggerSn: discovered?.loggerSn ?? existing.loggerSn,
+      plantStartDate: discovered?.startDate ?? existing.plantStartDate,
+      capacityKw:
+        discovered?.installedCapacityKw && discovered.installedCapacityKw > 0.5
+          ? discovered.installedCapacityKw
+          : existing.capacityKw,
+    },
+  });
+
+  // Reset cached live state for this user and immediately sync all history
+  const liveCache = getLiveCacheState(userId);
+  liveCache.fetchedAtMs = 0;
+  liveCache.payload = undefined;
+  liveCache.lastReadingWriteKey = undefined;
+
+  const syncRes = await syncDeyeData(userId, { backfill: true });
+  return {
+    ...syncRes,
+    message: syncRes.success
+      ? `Connected to Deye Cloud India and synced ${syncRes.syncedDays ?? 0} days since ${syncRes.plantStartDate ?? "plant start"}.`
+      : syncRes.message,
+  };
+}
+
+function extractHistoryItems(json: Record<string, unknown>): Array<Record<string, unknown>> {
+  const raw =
+    (json.stationDataItems as Array<Record<string, unknown>> | undefined) ??
+    (json.dataList as Array<Record<string, unknown>> | undefined) ??
+    ((json.data as Record<string, unknown> | undefined)?.stationDataItems as
+      | Array<Record<string, unknown>>
+      | undefined) ??
+    [];
+  return Array.isArray(raw) ? raw : [];
+}
+
+function buildMonthChunks(startYm: string, endYm: string, maxMonths = 12) {
+  const [sy, sm] = startYm.split("-").map(Number);
+  const [ey, em] = endYm.split("-").map(Number);
+  const startIdx = sy * 12 + (sm - 1);
+  const endIdx = ey * 12 + (em - 1);
+  const chunks: Array<{ startAt: string; endAt: string }> = [];
+
+  for (let idx = startIdx; idx <= endIdx; idx += maxMonths) {
+    const chunkEndIdx = Math.min(endIdx, idx + maxMonths - 1);
+    const cy1 = Math.floor(idx / 12);
+    const cm1 = (idx % 12) + 1;
+    const cy2 = Math.floor(chunkEndIdx / 12);
+    const cm2 = (chunkEndIdx % 12) + 1;
+    chunks.push({
+      startAt: `${cy1}-${String(cm1).padStart(2, "0")}`,
+      endAt: `${cy2}-${String(cm2).padStart(2, "0")}`,
+    });
+  }
+  return chunks;
+}
+
+function computeEnergySavingsInr(
+  gen: number,
+  exp: number,
+  imp: number,
+  importTariff: number,
+  exportTariff: number
+): number {
+  const selfUse = Math.max(0, gen - exp);
+  const savings =
+    selfUse * importTariff +
+    Math.min(exp, imp) * importTariff +
+    Math.max(0, exp - imp) * exportTariff;
+  return Number(savings.toFixed(0));
+}
+
+async function detectPlantStartDate(params: {
+  baseUrl: string;
+  stationIdPayload: string | number;
+  token: string;
+  existingStartDate: string | null;
+  todayIst: string;
+}): Promise<string> {
+  // 1. Check station/listWithDevice and station/detail for startOperatingTime
+  try {
+    const listResp = await postDeyeJson(
+      `${params.baseUrl}/station/listWithDevice`,
+      { page: 1, size: 20 },
+      params.token
+    );
+    const discovered = extractStationAndDevices(listResp.json);
+    if (discovered?.startDate && discovered.startDate <= params.todayIst) {
+      return discovered.startDate;
+    }
+
+    const detailResp = await postDeyeJson(
+      `${params.baseUrl}/station/detail`,
+      { stationId: params.stationIdPayload },
+      params.token
+    );
+    const detailData =
+      (detailResp.json.data as Record<string, unknown> | undefined) ?? detailResp.json;
+    const detailDate = parseUnixEpochToIstDate(
+      detailData.startOperatingTime ?? detailData.operatingTime ?? detailData.createTime
+    );
+    if (detailDate && detailDate <= params.todayIst) {
+      return detailDate;
+    }
+  } catch {
+    // Fall through to yearly history detection
+  }
+
+  // 2. Fallback: query yearly history (granularity: 4) from 2018 to current year
+  const currentYear = Number(params.todayIst.slice(0, 4));
+  try {
+    const yrResp = await postDeyeJson(
+      `${params.baseUrl}/station/history`,
+      {
+        stationId: params.stationIdPayload,
+        granularity: 4,
+        startAt: "2018",
+        endAt: String(currentYear),
+      },
+      params.token
+    );
+    const items = extractHistoryItems(yrResp.json);
+    const activeYears: number[] = [];
+    for (const item of items) {
+      const y =
+        Number(item.year ?? 0) ||
+        (item.dateTime ? getIstParts(new Date(Number(item.dateTime) * 1000)).year : 0);
+      const gen = Number(item.generationValue ?? item.generation ?? 0);
+      if (y >= 2010 && y <= currentYear && gen > 0) {
+        activeYears.push(y);
+      }
+    }
+    if (activeYears.length > 0) {
+      const earliestYear = Math.min(...activeYears);
+      return `${earliestYear}-01-01`;
+    }
+  } catch {
+    // ignore
+  }
+
+  if (params.existingStartDate && params.existingStartDate <= params.todayIst) {
+    return params.existingStartDate;
+  }
+  return `${currentYear}-01-01`;
+}
+
+interface IntradayBucket {
+  ts: Date;
+  powerW: number;
+  exportPowerW: number;
+  importPowerW: number;
+  consumptionPowerW: number;
+  gridVoltageV: number;
+  gridCurrentA: number;
+  acVoltageV: number;
+  acCurrentA: number;
+  dcVoltageV: number;
+  dcCurrentA: number;
+  pv1VoltageV: number;
+  pv1CurrentA: number;
+  pv2VoltageV: number;
+  pv2CurrentA: number;
+  gridFrequencyHz: number;
+  hasDeviceTelemetry: boolean;
+}
+
+async function scanAndPersistVoltageAndTripEpisodes(params: {
+  userId: string;
+  samples: Array<{
+    ts: Date;
+    gridVoltageV: number;
+    powerW: number;
+    pv1VoltageV: number;
+  }>;
+  warningV: number;
+  thresholdV: number;
+}) {
+  if (params.samples.length === 0) return;
+
+  // 1. Scan for L1 Grid Voltage >= warningV / thresholdV (264V+) episodes
+  interface VoltageEpisode {
+    startTs: Date;
+    lastTs: Date;
+    peakVoltageV: number;
+    minPowerW: number;
+    isDaytimeTrip: boolean;
+  }
+  let activeEp: VoltageEpisode | null = null;
+  const voltageEpisodes: VoltageEpisode[] = [];
+  for (const s of params.samples) {
+    if (s.gridVoltageV >= params.thresholdV) {
+      const isTrip = isDaytimeWindowIst(s.ts) && s.powerW < 80;
+      if (
+        activeEp &&
+        s.ts.getTime() - activeEp.lastTs.getTime() <= 10 * 60_000
+      ) {
+        activeEp.lastTs = s.ts;
+        activeEp.peakVoltageV = Math.max(activeEp.peakVoltageV, s.gridVoltageV);
+        activeEp.minPowerW = Math.min(activeEp.minPowerW, s.powerW);
+        activeEp.isDaytimeTrip = activeEp.isDaytimeTrip || isTrip;
+      } else {
+        if (activeEp) voltageEpisodes.push(activeEp);
+        activeEp = {
+          startTs: s.ts,
+          lastTs: s.ts,
+          peakVoltageV: s.gridVoltageV,
+          minPowerW: s.powerW,
+          isDaytimeTrip: isTrip,
+        };
+      }
+    } else if (
+      activeEp &&
+      s.ts.getTime() - activeEp.lastTs.getTime() > 10 * 60_000
+    ) {
+      voltageEpisodes.push(activeEp);
+      activeEp = null;
+    }
+  }
+  if (activeEp) voltageEpisodes.push(activeEp);
+
+  for (const ep of voltageEpisodes) {
+    const durationSec = Math.max(
+      60,
+      Math.round((ep.lastTs.getTime() - ep.startTs.getTime()) / 1000) + 60
+    );
+    const lostKwh = ep.isDaytimeTrip
+      ? Number(Math.max(0.08, (durationSec / 3600) * 2.4).toFixed(2))
+      : Number(Math.max(0.05, (durationSec / 3600) * 0.4).toFixed(2));
+    const roundedTs = new Date(
+      Math.floor(ep.startTs.getTime() / (5 * 60_000)) * 5 * 60_000
+    );
+    const translated = translateVoltageSpike(
+      ep.peakVoltageV,
+      params.thresholdV,
+      params.warningV,
+      ep.isDaytimeTrip
+    );
+    await prisma.voltageEvent.upsert({
+      where: {
+        userId_timestamp_peakVoltageV: {
+          userId: params.userId,
+          timestamp: roundedTs,
+          peakVoltageV: Number(ep.peakVoltageV.toFixed(1)),
+        },
+      },
+      update: {
+        durationSec,
+        isDaytimeTrip: ep.isDaytimeTrip,
+        estimatedLostKwh: lostKwh,
+      },
+      create: {
+        userId: params.userId,
+        timestamp: roundedTs,
+        peakVoltageV: Number(ep.peakVoltageV.toFixed(1)),
+        durationSec,
+        eventType: ep.isDaytimeTrip ? "daytime_trip" : "overvoltage",
+        isDaytimeTrip: ep.isDaytimeTrip,
+        estimatedLostKwh: lostKwh,
+        title: translated.title,
+        explanation: translated.explanation,
+        tip: translated.tip,
+        rawCode: translated.rawCode,
+        rawDetails: translated.rawDetails,
+        source: "deye",
+      },
+    });
+  }
+
+  // 2. Scan for sudden daytime output drops (09:00 AM - 04:00 PM IST) while sun is on panels
+  let dropEp: {
+    startTs: Date;
+    lastTs: Date;
+    priorPowerW: number;
+    peakVoltageV: number;
+  } | null = null;
+  let lastStrongPowerW = 0;
+  let lastStrongTs = 0;
+
+  for (const s of params.samples) {
+    const inDayWindow = isDaytimeWindowIst(s.ts);
+    if (inDayWindow && s.powerW >= 800) {
+      lastStrongPowerW = s.powerW;
+      lastStrongTs = s.ts.getTime();
+      if (dropEp) {
+        // Closed drop episode once generation recovered
+        const durSec = Math.max(
+          120,
+          Math.round((dropEp.lastTs.getTime() - dropEp.startTs.getTime()) / 1000) + 60
+        );
+        const lostKwh = Number(
+          Math.max(0.1, ((dropEp.priorPowerW / 1000) * durSec) / 3600).toFixed(2)
+        );
+        const peakV = Number(
+          Math.max(dropEp.peakVoltageV, params.thresholdV).toFixed(1)
+        );
+        const roundedTs = new Date(
+          Math.floor(dropEp.startTs.getTime() / (5 * 60_000)) * 5 * 60_000
+        );
+        const translated = translateVoltageSpike(
+          dropEp.peakVoltageV >= params.warningV ? dropEp.peakVoltageV : params.thresholdV,
+          params.thresholdV,
+          params.warningV,
+          true,
+          "DAYTIME_TRIP",
+          `Sudden daytime output drop from ${Math.round(dropEp.priorPowerW)}W while panels had DC input (L1 ${dropEp.peakVoltageV.toFixed(1)}V).`
+        );
+        await prisma.voltageEvent.upsert({
+          where: {
+            userId_timestamp_peakVoltageV: {
+              userId: params.userId,
+              timestamp: roundedTs,
+              peakVoltageV: peakV,
+            },
+          },
+          update: {
+            isDaytimeTrip: true,
+            durationSec: durSec,
+            estimatedLostKwh: lostKwh,
+          },
+          create: {
+            userId: params.userId,
+            timestamp: roundedTs,
+            peakVoltageV: peakV,
+            durationSec: durSec,
+            eventType: "daytime_trip",
+            isDaytimeTrip: true,
+            estimatedLostKwh: lostKwh,
+            title: translated.title,
+            explanation: translated.explanation,
+            tip: translated.tip,
+            rawCode: translated.rawCode,
+            rawDetails: translated.rawDetails,
+            source: "deye",
+          },
+        });
+        dropEp = null;
+      }
+    } else if (
+      inDayWindow &&
+      s.powerW <= 80 &&
+      lastStrongPowerW >= 800 &&
+      s.ts.getTime() - lastStrongTs <= 20 * 60_000 &&
+      (s.pv1VoltageV >= 150 || s.gridVoltageV >= params.warningV)
+    ) {
+      if (!dropEp) {
+        dropEp = {
+          startTs: s.ts,
+          lastTs: s.ts,
+          priorPowerW: lastStrongPowerW,
+          peakVoltageV: s.gridVoltageV,
+        };
+      } else {
+        dropEp.lastTs = s.ts;
+        dropEp.peakVoltageV = Math.max(dropEp.peakVoltageV, s.gridVoltageV);
+      }
+    }
+  }
+}
+
+async function syncDeyeAlertsWindow(params: {
+  userId: string;
+  baseUrl: string;
+  deviceSn: string;
+  token: string;
+  warningV: number;
+  thresholdV: number;
+  startSec: number;
+  endSec: number;
+}): Promise<number> {
+  let syncedAlerts = 0;
+  for (let page = 1; page <= 4; page++) {
+    const alertResp = await postDeyeJson(
+      `${params.baseUrl}/device/alertList`,
+      {
+        deviceSn: params.deviceSn,
+        startTimestamp: params.startSec,
+        endTimestamp: params.endSec,
+        page,
+        size: 50,
+      },
+      params.token
+    );
+
+    const alertList =
+      (alertResp.json.alertList as Array<Record<string, unknown>> | undefined) ??
+      (alertResp.json.dataList as Array<Record<string, unknown>> | undefined) ??
+      ((alertResp.json.data as Record<string, unknown> | undefined)?.alertList as
+        | Array<Record<string, unknown>>
+        | undefined) ??
+      [];
+
+    for (const al of alertList) {
+      const code = String(al.alertCode ?? al.code ?? al.faultCode ?? "");
+      const msg = String(
+        al.alertName ?? al.name ?? al.message ?? al.description ?? ""
+      );
+      const startEpoch = Number(
+        al.alertStartTime ?? al.beginTime ?? al.alertTime ?? al.createTime ?? params.endSec
+      );
+      const endEpoch = Number(al.alertEndTime ?? startEpoch + 120);
+      const ts = new Date(
+        startEpoch > 10_000_000_000 ? startEpoch : startEpoch * 1000
+      );
+      const durationSec = Math.max(
+        60,
+        endEpoch > startEpoch
+          ? endEpoch > 10_000_000_000
+            ? Math.round((endEpoch - startEpoch) / 1000)
+            : endEpoch - startEpoch
+          : 180
+      );
+
+      const externalId = `deye-alert-${al.alertId ?? al.id ?? `${code}-${startEpoch}`}`;
+      const translated = translateDeyeError(code, msg, "inverter");
+
+      await prisma.inverterAlert.upsert({
+        where: {
+          userId_externalId: {
+            userId: params.userId,
+            externalId,
+          },
+        },
+        update: {
+          title: translated.title,
+          explanation: translated.explanation,
+          tip: translated.tip,
+          severity: translated.severity,
+          category: translated.category,
+        },
+        create: {
+          userId: params.userId,
+          externalId,
+          timestamp: ts,
+          severity: translated.severity,
+          category: translated.category,
+          title: translated.title,
+          explanation: translated.explanation,
+          tip: translated.tip,
+          rawCode: translated.rawCode,
+          rawDetails: `${msg} (Code: ${code || "N/A"})`,
+          source: "deye",
+        },
+      });
+      syncedAlerts++;
+
+      if (/F33|F34|F41|F29|F56|G01|O\s*verVolt|Over\s*Volt/i.test(`${code} ${msg}`)) {
+        const roundedTs = new Date(
+          Math.floor(ts.getTime() / (5 * 60_000)) * 5 * 60_000
+        );
+        const isDayTrip = isDaytimeWindowIst(roundedTs);
+        await prisma.voltageEvent.upsert({
+          where: {
+            userId_timestamp_peakVoltageV: {
+              userId: params.userId,
+              timestamp: roundedTs,
+              peakVoltageV: params.thresholdV,
+            },
+          },
+          update: {
+            durationSec,
+            isDaytimeTrip: isDayTrip,
+            title: translated.title,
+            explanation: translated.explanation,
+            tip: translated.tip,
+          },
+          create: {
+            userId: params.userId,
+            timestamp: roundedTs,
+            peakVoltageV: params.thresholdV,
+            durationSec,
+            eventType: isDayTrip ? "daytime_trip" : "overvoltage",
+            isDaytimeTrip: isDayTrip,
+            estimatedLostKwh: isDayTrip
+              ? Number(Math.max(0.15, (durationSec / 3600) * 2.2).toFixed(2))
+              : 0.1,
+            title: translated.title,
+            explanation: translated.explanation,
+            tip: translated.tip,
+            rawCode: msg.match(/F\d+/i)?.[0] || code || "F41",
+            rawDetails: msg || undefined,
+            source: "deye",
+          },
+        });
+      }
+    }
+
+    const total = Number(alertResp.json.total ?? alertList.length);
+    if (alertList.length < 50 || page * 50 >= total) break;
+    await sleep(120);
+  }
+  return syncedAlerts;
+}
+
+async function ingestIntradayPointsForDate(params: {
+  userId: string;
+  baseUrl: string;
+  stationIdPayload: string | number;
+  deviceSn?: string | null;
+  token: string;
+  dateStr: string;
+  fallbackGridVoltageV: number;
+  fallbackAcVoltageV: number;
+  warningV: number;
+  thresholdV: number;
+}): Promise<{ count: number; peakPowerW: number; peakVoltageV: number }> {
+  const [intradayResp, devHistResp] = await Promise.all([
+    postDeyeJson(
+      `${params.baseUrl}/station/history`,
+      {
+        stationId: params.stationIdPayload,
+        granularity: 1,
+        startAt: params.dateStr,
+        endAt: params.dateStr,
+      },
+      params.token
+    ),
+    params.deviceSn
+      ? postDeyeJson(
+          `${params.baseUrl}/device/history`,
+          {
+            deviceSn: params.deviceSn,
+            granularity: 1,
+            startAt: params.dateStr,
+            endAt: params.dateStr,
+            measurePoints: [
+              "ACVoltageRUA",
+              "ACCurrentRUA",
+              "TotalActiveACOutputPower",
+              "DCVoltagePV1",
+              "DCCurrentPV1",
+            ],
+          },
+          params.token
+        )
+      : Promise.resolve({ ok: true, status: 200, json: {} as Record<string, unknown>, rawText: "" }),
+  ]);
+
+  const bucketMap = new Map<number, IntradayBucket>();
+  const rawVoltageSamples: Array<{
+    ts: Date;
+    gridVoltageV: number;
+    powerW: number;
+    pv1VoltageV: number;
+  }> = [];
+
+  // 1. Parse per-point device telemetry (captures real ACVoltageRUA spikes + DC strings)
+  const devItems =
+    (devHistResp.json.dataList as Array<Record<string, unknown>> | undefined) ??
+    [];
+  for (const item of devItems) {
+    const epoch = Number(item.time ?? item.dateTime ?? item.collectTime ?? 0);
+    if (!epoch) continue;
+    const ts = new Date(epoch > 10_000_000_000 ? epoch : epoch * 1000);
+    const bucketMs = Math.floor(ts.getTime() / (5 * 60_000)) * 5 * 60_000;
+
+    const metricMap = buildKeyLookup(
+      (item.itemList as Array<Record<string, unknown>> | undefined) ?? []
+    );
+    const gridV =
+      pickMetric(metricMap, ["ACVoltageRUA", "ACVoltage", "GridVoltage"]) ??
+      params.fallbackGridVoltageV;
+    const gridA = pickMetric(metricMap, ["ACCurrentRUA", "ACCurrent"]) ?? 0;
+    const devPW = pickMetric(metricMap, ["TotalActiveACOutputPower"], true);
+    const pv1V = pickMetric(metricMap, ["DCVoltagePV1"]) ?? 0;
+    const pv1A = pickMetric(metricMap, ["DCCurrentPV1"]) ?? 0;
+    const pv2V = pickMetric(metricMap, ["DCVoltagePV2"]) ?? 0;
+    const pv2A = pickMetric(metricMap, ["DCCurrentPV2"]) ?? 0;
+    const freqHz = pickMetric(metricMap, ["ACOutputFrequencyR"]) ?? 50.0;
+
+    const activeDc = [pv1V, pv2V].filter((v) => v > 10);
+    const dcV =
+      activeDc.length > 0
+        ? activeDc.reduce((s, v) => s + v, 0) / activeDc.length
+        : 0;
+    const dcA = pv1A + pv2A;
+    const powerW = devPW !== null ? Math.max(0, Math.round(devPW)) : 0;
+
+    rawVoltageSamples.push({
+      ts,
+      gridVoltageV: Number(gridV.toFixed(1)),
+      powerW,
+      pv1VoltageV: Number(pv1V.toFixed(1)),
+    });
+
+    const existing = bucketMap.get(bucketMs);
+    if (!existing) {
+      bucketMap.set(bucketMs, {
+        ts: new Date(bucketMs),
+        powerW,
+        exportPowerW: 0,
+        importPowerW: 0,
+        consumptionPowerW: 0,
+        gridVoltageV: Number(gridV.toFixed(1)),
+        gridCurrentA: Number(gridA.toFixed(2)),
+        acVoltageV: Number(gridV.toFixed(1)),
+        acCurrentA: Number(gridA.toFixed(2)),
+        dcVoltageV: Number(dcV.toFixed(1)),
+        dcCurrentA: Number(dcA.toFixed(2)),
+        pv1VoltageV: Number(pv1V.toFixed(1)),
+        pv1CurrentA: Number(pv1A.toFixed(2)),
+        pv2VoltageV: Number(pv2V.toFixed(1)),
+        pv2CurrentA: Number(pv2A.toFixed(2)),
+        gridFrequencyHz: Number(freqHz.toFixed(2)),
+        hasDeviceTelemetry: true,
+      });
+    } else {
+      // Preserve peak grid voltage inside this 5-min bucket
+      existing.gridVoltageV = Math.max(
+        existing.gridVoltageV,
+        Number(gridV.toFixed(1))
+      );
+      existing.acVoltageV = existing.gridVoltageV;
+      if (powerW > existing.powerW) existing.powerW = powerW;
+      if (gridA > existing.gridCurrentA) {
+        existing.gridCurrentA = Number(gridA.toFixed(2));
+        existing.acCurrentA = existing.gridCurrentA;
+      }
+      if (pv1V > existing.pv1VoltageV) existing.pv1VoltageV = Number(pv1V.toFixed(1));
+      if (pv1A > existing.pv1CurrentA) existing.pv1CurrentA = Number(pv1A.toFixed(2));
+      if (dcV > existing.dcVoltageV) existing.dcVoltageV = Number(dcV.toFixed(1));
+      if (dcA > existing.dcCurrentA) existing.dcCurrentA = Number(dcA.toFixed(2));
+    }
+  }
+
+  // 2. Merge station/history power/export/import/consumption curve
+  const intradayList = extractHistoryItems(intradayResp.json);
+  for (const pt of intradayList) {
+    const epoch = Number(pt.dateTime ?? pt.timeStamp ?? pt.collectTime ?? 0);
+    if (!epoch) continue;
+    const ptTs = new Date(epoch > 10_000_000_000 ? epoch : epoch * 1000);
+    const bucketMs = Math.floor(ptTs.getTime() / (5 * 60_000)) * 5 * 60_000;
+    const pW = Math.max(0, Math.round(Number(pt.generationPower ?? pt.power ?? 0)));
+    const wireW = Number(pt.wirePower ?? pt.gridPower ?? 0);
+    const expW =
+      wireW < 0
+        ? Math.abs(Math.round(wireW))
+        : Math.max(0, Math.round(Number(pt.exportPower ?? 0)));
+    const impW =
+      wireW > 0
+        ? Math.round(wireW)
+        : Math.max(
+            0,
+            Math.round(Number(pt.buyPower ?? pt.purchasePower ?? pt.importPower ?? 0))
+          );
+    const useW = Math.max(
+      0,
+      Math.round(
+        Number(pt.usePower ?? pt.consumptionPower ?? Math.max(0, pW - expW + impW))
+      )
+    );
+
+    const existing = bucketMap.get(bucketMs);
+    if (!existing) {
+      bucketMap.set(bucketMs, {
+        ts: new Date(bucketMs),
+        powerW: pW,
+        exportPowerW: expW,
+        importPowerW: impW,
+        consumptionPowerW: useW,
+        gridVoltageV: params.fallbackGridVoltageV,
+        gridCurrentA: 0,
+        acVoltageV: params.fallbackAcVoltageV,
+        acCurrentA: 0,
+        dcVoltageV: 0,
+        dcCurrentA: 0,
+        pv1VoltageV: 0,
+        pv1CurrentA: 0,
+        pv2VoltageV: 0,
+        pv2CurrentA: 0,
+        gridFrequencyHz: 50.0,
+        hasDeviceTelemetry: false,
+      });
+    } else {
+      existing.powerW = Math.max(existing.powerW, pW);
+      existing.exportPowerW = expW;
+      existing.importPowerW = impW;
+      existing.consumptionPowerW = useW;
+    }
+  }
+
+  let count = 0;
+  let peakPowerW = 0;
+  let peakVoltageV = params.fallbackGridVoltageV;
+
+  const sortedBuckets = Array.from(bucketMap.values()).sort(
+    (a, b) => a.ts.getTime() - b.ts.getTime()
+  );
+
+  for (const b of sortedBuckets) {
+    if (b.powerW > peakPowerW) peakPowerW = b.powerW;
+    if (b.gridVoltageV > peakVoltageV) peakVoltageV = b.gridVoltageV;
+
+    await prisma.telemetryReading.upsert({
+      where: {
+        userId_timestamp: {
+          userId: params.userId,
+          timestamp: b.ts,
+        },
+      },
+      update: {
+        powerW: b.powerW,
+        exportPowerW: b.exportPowerW,
+        importPowerW: b.importPowerW,
+        consumptionPowerW: b.consumptionPowerW,
+        ...(b.hasDeviceTelemetry
+          ? {
+              gridVoltageV: b.gridVoltageV,
+              gridCurrentA: b.gridCurrentA,
+              acVoltageV: b.acVoltageV,
+              acCurrentA: b.acCurrentA,
+              dcVoltageV: b.dcVoltageV,
+              dcCurrentA: b.dcCurrentA,
+              pv1VoltageV: b.pv1VoltageV,
+              pv1CurrentA: b.pv1CurrentA,
+              pv2VoltageV: b.pv2VoltageV,
+              pv2CurrentA: b.pv2CurrentA,
+              gridFrequencyHz: b.gridFrequencyHz,
+            }
+          : {}),
+        source: "deye",
+      },
+      create: {
+        userId: params.userId,
+        timestamp: b.ts,
+        powerW: b.powerW,
+        gridVoltageV: b.gridVoltageV,
+        gridCurrentA: b.gridCurrentA,
+        acVoltageV: b.acVoltageV,
+        acCurrentA: b.acCurrentA,
+        dcVoltageV: b.dcVoltageV,
+        dcCurrentA: b.dcCurrentA,
+        pv1VoltageV: b.pv1VoltageV,
+        pv1CurrentA: b.pv1CurrentA,
+        pv2VoltageV: b.pv2VoltageV,
+        pv2CurrentA: b.pv2CurrentA,
+        gridFrequencyHz: b.gridFrequencyHz,
+        exportPowerW: b.exportPowerW,
+        importPowerW: b.importPowerW,
+        consumptionPowerW: b.consumptionPowerW,
+        source: "deye",
+      },
+    });
+    count++;
+  }
+
+  rawVoltageSamples.sort((a, b) => a.ts.getTime() - b.ts.getTime());
+  await scanAndPersistVoltageAndTripEpisodes({
+    userId: params.userId,
+    samples: rawVoltageSamples,
+    warningV: params.warningV,
+    thresholdV: params.thresholdV,
+  });
+
+  return { count, peakPowerW, peakVoltageV };
+}
+
+export async function fetchDeyeIntradayForDate(
+  userId: string,
+  dateStr: string
+): Promise<{
+  success: boolean;
+  count: number;
+  peakVoltageV: number;
+}> {
+  const tokenCheck = await ensureValidDeyeToken(userId);
+  if (!tokenCheck.ok || !tokenCheck.config.stationId) {
+    return { success: false, count: 0, peakVoltageV: 230 };
+  }
+  const { config, token } = tokenCheck;
+  const { baseUrl } = resolveDeyeCredentials(config);
+  const stationIdNum = Number(config.stationId);
+  const stationIdPayload = Number.isNaN(stationIdNum) ? config.stationId! : stationIdNum;
+
+  const dayRow = await prisma.dailySummary.findUnique({
+    where: { userId_date: { userId, date: dateStr } },
+  });
+  const res = await ingestIntradayPointsForDate({
+    userId,
+    baseUrl,
+    stationIdPayload,
+    deviceSn: config.inverterSn,
+    token,
+    dateStr,
+    fallbackGridVoltageV: dayRow?.peakVoltageV ?? config.voltageNominal,
+    fallbackAcVoltageV: dayRow?.peakVoltageV ?? config.voltageNominal,
+    warningV: config.voltageWarning,
+    thresholdV: config.voltageThreshold,
+  });
+
+  if (dayRow) {
+    await prisma.dailySummary.update({
+      where: { userId_date: { userId, date: dateStr } },
+      data: {
+        peakPowerW: Math.max(dayRow.peakPowerW, res.peakPowerW),
+        peakVoltageV: Math.max(dayRow.peakVoltageV, res.peakVoltageV),
+      },
+    });
+  }
+
+  return { success: true, count: res.count, peakVoltageV: res.peakVoltageV };
+}
+
+export async function recoverPastDateTelemetryAndAlerts(
+  userId: string,
+  dateStr: string
+): Promise<{ success: boolean; count: number; peakVoltageV: number; syncedAlerts: number }> {
+  const tokenCheck = await ensureValidDeyeToken(userId);
+  if (!tokenCheck.ok || !tokenCheck.config.stationId) {
+    return { success: false, count: 0, peakVoltageV: 230, syncedAlerts: 0 };
+  }
+  const { config, token } = tokenCheck;
+  const { baseUrl } = resolveDeyeCredentials(config);
+  const stationIdNum = Number(config.stationId);
+  const stationIdPayload = Number.isNaN(stationIdNum) ? config.stationId! : stationIdNum;
+
+  const res = await fetchDeyeIntradayForDate(userId, dateStr);
+
+  // Also recover DailySummary if missing for that date
+  const existingDay = await prisma.dailySummary.findUnique({
+    where: { userId_date: { userId, date: dateStr } },
+  });
+  if (!existingDay) {
+    const dailyResp = await postDeyeJson(
+      `${baseUrl}/station/history`,
+      {
+        stationId: stationIdPayload,
+        granularity: 2,
+        startAt: dateStr,
+        endAt: shiftIstDate(dateStr, 1),
+      },
+      token
+    );
+    const items = extractHistoryItems(dailyResp.json);
+    const matched = items.find((item) => {
+      const y = Number(item.year ?? 0);
+      const m = Number(item.month ?? 0);
+      const d = Number(item.day ?? 0);
+      const ds =
+        y && m && d
+          ? `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`
+          : item.dateTime
+          ? getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr
+          : "";
+      return ds === dateStr;
+    });
+    if (matched) {
+      const gen = Number(matched.generationValue ?? matched.generation ?? 0);
+      const exp = Number(matched.gridValue ?? matched.exportValue ?? matched.sellValue ?? 0);
+      const imp = Number(matched.purchaseValue ?? matched.buyValue ?? matched.importValue ?? 0);
+      const use = Number(matched.consumptionValue ?? matched.useValue ?? Math.max(0, gen - exp + imp));
+      const savings = computeEnergySavingsInr(
+        gen,
+        exp,
+        imp,
+        config.importTariffInr,
+        config.exportTariffInr
+      );
+      await prisma.dailySummary.upsert({
+        where: { userId_date: { userId, date: dateStr } },
+        update: {
+          generationKwh: Number(gen.toFixed(2)),
+          exportKwh: Number(exp.toFixed(2)),
+          importKwh: Number(imp.toFixed(2)),
+          consumptionKwh: Number(use.toFixed(2)),
+          peakVoltageV: res.peakVoltageV,
+          savingsInr: savings,
+          isCompleted: dateStr < getIstParts().dateStr,
+          source: "deye",
+        },
+        create: {
+          userId,
+          date: dateStr,
+          generationKwh: Number(gen.toFixed(2)),
+          exportKwh: Number(exp.toFixed(2)),
+          importKwh: Number(imp.toFixed(2)),
+          consumptionKwh: Number(use.toFixed(2)),
+          peakVoltageV: res.peakVoltageV,
+          savingsInr: savings,
+          isCompleted: dateStr < getIstParts().dateStr,
+          source: "deye",
+        },
+      });
+    }
+  }
+
+  let syncedAlerts = 0;
+  if (config.inverterSn) {
+    const startSec = Math.floor(makeIstDate(dateStr, 0, 0, 0).getTime() / 1000) - 3600;
+    const endSec = Math.min(
+      Math.floor(Date.now() / 1000),
+      startSec + 48 * 3600
+    );
+    if (endSec > startSec) {
+      syncedAlerts = await syncDeyeAlertsWindow({
+        userId,
+        baseUrl,
+        deviceSn: config.inverterSn,
+        token,
+        warningV: config.voltageWarning,
+        thresholdV: config.voltageThreshold,
+        startSec,
+        endSec,
+      });
+    }
+  }
+
+  return {
+    success: res.success,
+    count: res.count,
+    peakVoltageV: res.peakVoltageV,
+    syncedAlerts,
+  };
+}
+
+export async function syncDeyeData(
+  userId: string,
+  options?: { backfill?: boolean }
+): Promise<DeyeSyncResult> {
+  const tokenCheck = await ensureValidDeyeToken(userId);
+  if (!tokenCheck.ok) {
+    return {
+      success: false,
+      message: tokenCheck.error.title,
+      translatedError: tokenCheck.error,
+    };
+  }
+
+  let { config } = tokenCheck;
+  const { token } = tokenCheck;
+  const { baseUrl } = resolveDeyeCredentials(config);
+
+  try {
+    // Ensure stationId & inverterSn are discovered
+    if (!config.stationId || !config.inverterSn) {
+      const stationResp = await postDeyeJson(
+        `${baseUrl}/station/listWithDevice`,
+        { page: 1, size: 20 },
+        token
+      );
+      const discovered = extractStationAndDevices(stationResp.json);
+      if (discovered) {
+        config = await prisma.plantConfig.update({
+          where: { userId },
+          data: {
+            stationId: discovered.stationId ?? config.stationId,
+            inverterSn: discovered.inverterSn ?? config.inverterSn,
+            loggerSn: discovered.loggerSn ?? config.loggerSn,
+            plantStartDate: discovered.startDate ?? config.plantStartDate,
+          },
+        });
+      }
+    }
+
+    if (!config.stationId) {
+      const err = translateDeyeError("NO_STATION", "No solar plant found on this Deye account", "sync");
+      return { success: false, message: err.title, translatedError: err };
+    }
+
+    const stationIdNum = Number(config.stationId);
+    const stationIdPayload = Number.isNaN(stationIdNum) ? config.stationId : stationIdNum;
+
+    // 1. Live telemetry (/v1.0/station/latest + /v1.0/device/latest)
+    const [stLatestResp, devLatestResp] = await Promise.all([
+      postDeyeJson(`${baseUrl}/station/latest`, { stationId: stationIdPayload }, token),
+      config.inverterSn
+        ? postDeyeJson(
+            `${baseUrl}/device/latest`,
+            { deviceList: [config.inverterSn], deviceType: "INVERTER" },
+            token
+          )
+        : Promise.resolve({ ok: true, status: 200, json: {} as Record<string, unknown>, rawText: "" }),
+    ]);
+
+    const live = parseDeyeDeviceTelemetry(devLatestResp.json, stLatestResp.json);
+    const roundedLiveTs = new Date(Math.floor(live.timestamp.getTime() / 60_000) * 60_000);
+    const now = new Date();
+    const nowIst = getIstParts(now);
+
+    await Promise.all([
+      prisma.telemetryReading.upsert({
+        where: {
+          userId_timestamp: {
+            userId,
+            timestamp: roundedLiveTs,
+          },
+        },
+        update: {
+          ...live,
+          timestamp: roundedLiveTs,
+          source: "deye",
+        },
+        create: {
+          ...live,
+          userId,
+          timestamp: roundedLiveTs,
+          source: "deye",
+        },
+      }),
+      recordMinuteTelemetryLog(userId, live, nowIst.dateStr, nowIst.hour, nowIst.minute),
+    ]);
+
+    await detectAndStoreVoltageEvent({
+      userId,
+      timestamp: roundedLiveTs,
+      gridVoltageV: live.gridVoltageV,
+      powerW: live.powerW,
+      warningV: config.voltageWarning,
+      thresholdV: config.voltageThreshold,
+      source: "deye",
+    });
+
+    const todayIst = getIstParts().dateStr;
+    let syncedPoints = 1;
+    let syncedDays = 0;
+    let syncedMonths = 0;
+    let syncedYears = 0;
+    let syncedAlerts = 0;
+
+    // 2. Intraday 5-min history for today (granularity: 1)
+    const intradayToday = await ingestIntradayPointsForDate({
+      userId,
+      baseUrl,
+      stationIdPayload,
+      deviceSn: config.inverterSn,
+      token,
+      dateStr: todayIst,
+      fallbackGridVoltageV: live.gridVoltageV,
+      fallbackAcVoltageV: live.acVoltageV,
+      warningV: config.voltageWarning,
+      thresholdV: config.voltageThreshold,
+    });
+    syncedPoints += intradayToday.count;
+    const todayPeakPower = Math.max(live.powerW, intradayToday.peakPowerW);
+    const todayPeakVoltage = Math.max(
+      live.gridVoltageV,
+      intradayToday.peakVoltageV
+    );
+
+    // Derive today's Export / Import kWh accurately from device counters
+    const devDataArr =
+      ((devLatestResp.json.deviceDataList as Array<Record<string, unknown>> | undefined)?.[0]
+        ?.dataList as Array<Record<string, unknown>> | undefined) ??
+      (devLatestResp.json.dataList as Array<Record<string, unknown>> | undefined) ??
+      [];
+    const todayDevMap = buildKeyLookup(devDataArr);
+    const rawGridFeedIn = pickMetric(todayDevMap, [
+      "TotalGridFeedIn",
+      "DailyGridFeedIn",
+      "GridFeedIn",
+    ]);
+    const rawPurchased = pickMetric(todayDevMap, [
+      "TotalEnergyPurchased",
+      "DailyEnergyPurchased",
+    ]);
+    const rawDailyCons = pickMetric(todayDevMap, [
+      "DailyConsumption",
+      "TotalConsumption",
+    ]);
+    const todayExportKwh =
+      rawGridFeedIn !== null && rawGridFeedIn <= Math.max(live.dayEnergyKwh * 1.15, 0.5)
+        ? Number(rawGridFeedIn.toFixed(2))
+        : Number((live.dayEnergyKwh * 0.65).toFixed(2));
+    const todayImportKwh =
+      rawPurchased !== null && rawPurchased <= 250
+        ? Number(rawPurchased.toFixed(2))
+        : 0;
+    const todayConsumptionKwh =
+      rawDailyCons !== null && rawDailyCons <= 300
+        ? Number(rawDailyCons.toFixed(2))
+        : Number(
+            Math.max(0, live.dayEnergyKwh - todayExportKwh + todayImportKwh).toFixed(2)
+          );
+    const todaySavingsInr = computeEnergySavingsInr(
+      live.dayEnergyKwh,
+      todayExportKwh,
+      todayImportKwh,
+      config.importTariffInr,
+      config.exportTariffInr
+    );
+
+    // Upsert today's DailySummary
+    await prisma.dailySummary.upsert({
+      where: { userId_date: { userId, date: todayIst } },
+      update: {
+        generationKwh: live.dayEnergyKwh,
+        exportKwh: todayExportKwh,
+        importKwh: todayImportKwh,
+        consumptionKwh: todayConsumptionKwh,
+        peakPowerW: todayPeakPower,
+        peakVoltageV: todayPeakVoltage,
+        savingsInr: todaySavingsInr,
+        isCompleted: false,
+        source: "deye",
+      },
+      create: {
+        userId,
+        date: todayIst,
+        generationKwh: live.dayEnergyKwh,
+        exportKwh: todayExportKwh,
+        importKwh: todayImportKwh,
+        consumptionKwh: todayConsumptionKwh,
+        peakPowerW: todayPeakPower,
+        peakVoltageV: todayPeakVoltage,
+        savingsInr: todaySavingsInr,
+        isCompleted: false,
+        source: "deye",
+      },
+    });
+
+    let detectedStartDate = config.plantStartDate;
+    let yearlyTotalSum = 0;
+
+    // 3. Complete All-Time Backfill from Commissioning Date -> Today (granularity: 4, 3, 2)
+    if (options?.backfill) {
+      detectedStartDate = await detectPlantStartDate({
+        baseUrl,
+        stationIdPayload,
+        token,
+        existingStartDate: config.plantStartDate,
+        todayIst,
+      });
+
+      const startYear = Number(detectedStartDate.slice(0, 4));
+      const currentYear = Number(todayIst.slice(0, 4));
+
+      // 3a. Yearly history (granularity: 4)
+      const yearlyResp = await postDeyeJson(
+        `${baseUrl}/station/history`,
+        {
+          stationId: stationIdPayload,
+          granularity: 4,
+          startAt: String(startYear),
+          endAt: String(currentYear),
+        },
+        token
+      );
+      for (const item of extractHistoryItems(yearlyResp.json)) {
+        const y =
+          Number(item.year ?? 0) ||
+          (item.dateTime ? getIstParts(new Date(Number(item.dateTime) * 1000)).year : 0);
+        if (!y) continue;
+        const yearStr = String(y);
+        const gen = Number(item.generationValue ?? item.generation ?? 0);
+        const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
+        const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
+        const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
+        const savings = computeEnergySavingsInr(
+          gen,
+          exp,
+          imp,
+          config.importTariffInr,
+          config.exportTariffInr
+        );
+        yearlyTotalSum += gen;
+
+        await prisma.yearlySummary.upsert({
+          where: { userId_year: { userId, year: yearStr } },
+          update: {
+            generationKwh: Number(gen.toFixed(2)),
+            exportKwh: Number(exp.toFixed(2)),
+            importKwh: Number(imp.toFixed(2)),
+            consumptionKwh: Number(use.toFixed(2)),
+            savingsInr: savings,
+            source: "deye",
+          },
+          create: {
+            userId,
+            year: yearStr,
+            generationKwh: Number(gen.toFixed(2)),
+            exportKwh: Number(exp.toFixed(2)),
+            importKwh: Number(imp.toFixed(2)),
+            consumptionKwh: Number(use.toFixed(2)),
+            savingsInr: savings,
+            source: "deye",
+          },
+        });
+        syncedYears++;
+      }
+
+      // 3b. Monthly history (granularity: 3) in <= 12-month chunks
+      const monthChunks = buildMonthChunks(
+        detectedStartDate.slice(0, 7),
+        todayIst.slice(0, 7),
+        12
+      );
+      for (const mChunk of monthChunks) {
+        await sleep(150);
+        const mResp = await postDeyeJson(
+          `${baseUrl}/station/history`,
+          {
+            stationId: stationIdPayload,
+            granularity: 3,
+            startAt: mChunk.startAt,
+            endAt: mChunk.endAt,
+          },
+          token
+        );
+        for (const item of extractHistoryItems(mResp.json)) {
+          const year = Number(item.year ?? 0);
+          const month = Number(item.month ?? 0);
+          let ym = "";
+          if (year && month) {
+            ym = `${year}-${String(month).padStart(2, "0")}`;
+          } else if (item.dateTime) {
+            ym = getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr.slice(0, 7);
+          }
+          if (!ym) continue;
+
+          const gen = Number(item.generationValue ?? item.generation ?? 0);
+          const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
+          const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
+          const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
+          const savings = computeEnergySavingsInr(
+            gen,
+            exp,
+            imp,
+            config.importTariffInr,
+            config.exportTariffInr
+          );
+
+          await prisma.monthlySummary.upsert({
+            where: { userId_yearMonth: { userId, yearMonth: ym } },
+            update: {
+              generationKwh: Number(gen.toFixed(2)),
+              exportKwh: Number(exp.toFixed(2)),
+              importKwh: Number(imp.toFixed(2)),
+              consumptionKwh: Number(use.toFixed(2)),
+              savingsInr: savings,
+              source: "deye",
+            },
+            create: {
+              userId,
+              yearMonth: ym,
+              generationKwh: Number(gen.toFixed(2)),
+              exportKwh: Number(exp.toFixed(2)),
+              importKwh: Number(imp.toFixed(2)),
+              consumptionKwh: Number(use.toFixed(2)),
+              savingsInr: savings,
+              source: "deye",
+            },
+          });
+          syncedMonths++;
+        }
+      }
+
+      // 3c. Daily history (granularity: 2) sequentially in <= 30-day chunks from startDate -> today
+      const dayChunks = buildDateChunks(detectedStartDate, todayIst, 30);
+      for (const chunk of dayChunks) {
+        await sleep(150);
+        const dailyResp = await postDeyeJson(
+          `${baseUrl}/station/history`,
+          {
+            stationId: stationIdPayload,
+            granularity: 2,
+            startAt: chunk.startAt,
+            endAt: chunk.endAt,
+          },
+          token
+        );
+
+        for (const item of extractHistoryItems(dailyResp.json)) {
+          const year = Number(item.year ?? 0);
+          const month = Number(item.month ?? 0);
+          const day = Number(item.day ?? 0);
+          let dateStr = "";
+          if (year && month && day) {
+            dateStr = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+          } else if (item.dateTime) {
+            dateStr = getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr;
+          }
+          if (!dateStr) continue;
+
+          const gen = Number(item.generationValue ?? item.generation ?? 0);
+          const exp = Number(item.gridValue ?? item.exportValue ?? item.sellValue ?? gen * 0.6);
+          const imp = Number(item.purchaseValue ?? item.buyValue ?? item.importValue ?? 0);
+          const use = Number(item.consumptionValue ?? item.useValue ?? Math.max(0, gen - exp + imp));
+          const savings = computeEnergySavingsInr(
+            gen,
+            exp,
+            imp,
+            config.importTariffInr,
+            config.exportTariffInr
+          );
+
+          await prisma.dailySummary.upsert({
+            where: { userId_date: { userId, date: dateStr } },
+            update: {
+              generationKwh: Number(gen.toFixed(2)),
+              exportKwh: Number(exp.toFixed(2)),
+              importKwh: Number(imp.toFixed(2)),
+              consumptionKwh: Number(use.toFixed(2)),
+              savingsInr: savings,
+              isCompleted: dateStr < todayIst,
+              source: "deye",
+            },
+            create: {
+              userId,
+              date: dateStr,
+              generationKwh: Number(gen.toFixed(2)),
+              exportKwh: Number(exp.toFixed(2)),
+              importKwh: Number(imp.toFixed(2)),
+              consumptionKwh: Number(use.toFixed(2)),
+              savingsInr: savings,
+              isCompleted: dateStr < todayIst,
+              source: "deye",
+            },
+          });
+          syncedDays++;
+        }
+      }
+    }
+
+    // 4. Fetch alarms via /v1.0/device/alertList (<= 30-day window)
+    if (config.inverterSn) {
+      const endSec = Math.floor(Date.now() / 1000);
+      const startSec = endSec - 29 * 86400;
+      syncedAlerts = await syncDeyeAlertsWindow({
+        userId,
+        baseUrl,
+        deviceSn: config.inverterSn,
+        token,
+        warningV: config.voltageWarning,
+        thresholdV: config.voltageThreshold,
+        startSec,
+        endSec,
+      });
+    }
+
+    // 5. Anchor lifetime total kWh from inverter device/latest & yearly totals
+    const lifetimeAnchor = Number(
+      Math.max(config.lifetimeTotalKwh, live.totalEnergyKwh, yearlyTotalSum).toFixed(2)
+    );
+
+    await prisma.plantConfig.update({
+      where: { userId },
+      data: {
+        lastSyncedAt: new Date(),
+        deyeLastError: null,
+        plantStartDate: detectedStartDate ?? config.plantStartDate,
+        lifetimeTotalKwh: lifetimeAnchor,
+      },
+    });
+
+    return {
+      success: true,
+      message: options?.backfill
+        ? `Synced ${syncedDays} days since ${detectedStartDate ?? "plant start"}.`
+        : "Deye Cloud data synced successfully.",
+      stationId: config.stationId,
+      inverterSn: config.inverterSn,
+      plantStartDate: detectedStartDate ?? config.plantStartDate,
+      lifetimeTotalKwh: lifetimeAnchor,
+      syncedPoints,
+      syncedDays,
+      syncedMonths,
+      syncedYears,
+      syncedAlerts,
+    };
+  } catch (err) {
+    const translated = translateDeyeError(
+      "NETWORK_ERROR",
+      err instanceof Error ? err.message : "Sync failed",
+      "sync"
+    );
+    await prisma.plantConfig.update({
+      where: { userId },
+      data: { deyeLastError: translated.title },
+    });
+    return {
+      success: false,
+      message: translated.title,
+      translatedError: translated,
+    };
+  }
+}
+
+export interface LiveTelemetryPayload {
+  ok: boolean;
+  deyeConnected: boolean;
+  cached: boolean;
+  stale: boolean;
+  dateStr: string;
+  minuteKey: string;
+  timeLabel: string;
+  fetchedAtIso: string;
+  inverterTime12h: string;
+  lastSyncedLabel: string;
+  powerFlow: {
+    generationPowerW: number;
+    consumptionPowerW: number;
+    exportPowerW: number;
+    importPowerW: number;
+    lastUpdated12h: string;
+  };
+  metrics: {
+    generationPowerW: number;
+    gridPowerW: number;
+    purchasePowerW: number;
+    consumptionPowerW: number;
+    todayKwh: number;
+    totalEnergyKwh: number;
+    gridVoltageV: number;
+    gridCurrentA: number;
+    voltageStatus: VoltageClassification;
+    dcVoltageV: number;
+    dcCurrentA: number;
+    acVoltageV: number;
+    acCurrentA: number;
+    pv1VoltageV: number;
+    pv1CurrentA: number;
+    pv2VoltageV: number;
+    pv2CurrentA: number;
+    efficiencyPct: number;
+    inverterTempC: number;
+    gridFrequencyHz: number;
+    loggerSignalPct: number;
+    isGenerating: boolean;
+    liveStatus: string;
+    voltageThresholdV: number;
+  };
+}
+
+const LIVE_CACHE_TTL_MS = 10_000;
+
+interface LiveCacheState {
+  fetchedAtMs: number;
+  payload?: LiveTelemetryPayload;
+  inFlight?: Promise<LiveTelemetryPayload>;
+  lastReadingWriteKey?: string;
+}
+
+const globalForLiveCache = globalThis as unknown as {
+  __sunIqLiveCacheByUser?: Map<string, LiveCacheState>;
+};
+
+function getLiveCacheState(userId: string): LiveCacheState {
+  if (!globalForLiveCache.__sunIqLiveCacheByUser) {
+    globalForLiveCache.__sunIqLiveCacheByUser = new Map();
+  }
+  let state = globalForLiveCache.__sunIqLiveCacheByUser.get(userId);
+  if (!state) {
+    state = { fetchedAtMs: 0 };
+    globalForLiveCache.__sunIqLiveCacheByUser.set(userId, state);
+  }
+  return state;
+}
+
+async function recordMinuteTelemetryLog(
+  userId: string,
+  live: ReturnType<typeof parseDeyeDeviceTelemetry>,
+  dateStr: string,
+  hour24: number,
+  minute: number
+) {
+  const minuteKey = `${String(hour24).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  const bucketTs = makeIstDate(dateStr, hour24, minute, 0);
+
+  await prisma.telemetryLog.upsert({
+    where: {
+      userId_dateStr_minuteKey: {
+        userId,
+        dateStr,
+        minuteKey,
+      },
+    },
+    update: {
+      timestamp: bucketTs,
+      generationPowerW: live.powerW,
+      gridPowerW: live.exportPowerW,
+      purchasePowerW: live.importPowerW,
+      consumptionPowerW: live.consumptionPowerW,
+      todayKwh: live.dayEnergyKwh,
+      gridVoltageV: live.gridVoltageV,
+      gridCurrentA: live.gridCurrentA,
+      dcVoltageV: live.dcVoltageV,
+      dcCurrentA: live.dcCurrentA,
+    },
+    create: {
+      userId,
+      dateStr,
+      minuteKey,
+      timestamp: bucketTs,
+      generationPowerW: live.powerW,
+      gridPowerW: live.exportPowerW,
+      purchasePowerW: live.importPowerW,
+      consumptionPowerW: live.consumptionPowerW,
+      todayKwh: live.dayEnergyKwh,
+      gridVoltageV: live.gridVoltageV,
+      gridCurrentA: live.gridCurrentA,
+      dcVoltageV: live.dcVoltageV,
+      dcCurrentA: live.dcCurrentA,
+    },
+  });
+
+  return { minuteKey, bucketTs };
+}
+
+function buildLivePayloadFromMetrics(params: {
+  ok: boolean;
+  deyeConnected: boolean;
+  cached: boolean;
+  stale: boolean;
+  now: Date;
+  inverterTs: Date;
+  powerW: number;
+  gridPowerW: number;
+  purchasePowerW: number;
+  consumptionPowerW: number;
+  todayKwh: number;
+  totalEnergyKwh: number;
+  gridVoltageV: number;
+  gridCurrentA: number;
+  dcVoltageV: number;
+  dcCurrentA: number;
+  acVoltageV: number;
+  acCurrentA: number;
+  pv1VoltageV: number;
+  pv1CurrentA: number;
+  pv2VoltageV: number;
+  pv2CurrentA: number;
+  efficiencyPct: number;
+  inverterTempC: number;
+  gridFrequencyHz: number;
+  loggerSignalPct: number;
+  warningV: number;
+  thresholdV: number;
+  hasData: boolean;
+}): LiveTelemetryPayload {
+  const ist = getIstParts(params.now);
+  const minuteKey = `${String(ist.hour).padStart(2, "0")}:${String(ist.minute).padStart(2, "0")}`;
+  const timeLabel = formatHourMinute12h(ist.hour, ist.minute);
+  const isGenerating = params.powerW >= 25;
+  const isDaytime = ist.hour >= 6 && ist.hour < 18;
+  const liveStatus = isGenerating
+    ? "Generating"
+    : params.hasData
+    ? isDaytime
+      ? "Low Light"
+      : "Standby"
+    : "Awaiting Sync";
+  const balancedConsumptionW =
+    params.consumptionPowerW > 0
+      ? Math.round(params.consumptionPowerW)
+      : Math.max(0, Math.round(params.powerW - params.gridPowerW + params.purchasePowerW));
+
+  return {
+    ok: params.ok,
+    deyeConnected: params.deyeConnected,
+    cached: params.cached,
+    stale: params.stale,
+    dateStr: ist.dateStr,
+    minuteKey,
+    timeLabel,
+    fetchedAtIso: params.now.toISOString(),
+    inverterTime12h: params.hasData ? formatIstTime12h(params.inverterTs) : "--:--",
+    lastSyncedLabel: params.hasData ? formatIstDateTime12h(params.now) : "Awaiting Sync",
+    powerFlow: {
+      generationPowerW: Math.round(params.powerW),
+      consumptionPowerW: balancedConsumptionW,
+      exportPowerW: Math.round(params.gridPowerW),
+      importPowerW: Math.round(params.purchasePowerW),
+      lastUpdated12h: params.hasData ? formatIstTime12h(params.inverterTs) : "--:--",
+    },
+    metrics: {
+      generationPowerW: Math.round(params.powerW),
+      gridPowerW: Math.round(params.gridPowerW),
+      purchasePowerW: Math.round(params.purchasePowerW),
+      consumptionPowerW: balancedConsumptionW,
+      todayKwh: Number(params.todayKwh.toFixed(2)),
+      totalEnergyKwh: Number(params.totalEnergyKwh.toFixed(2)),
+      gridVoltageV: Number(params.gridVoltageV.toFixed(1)),
+      gridCurrentA: Number(params.gridCurrentA.toFixed(2)),
+      voltageStatus: classifyVoltage(params.gridVoltageV, params.warningV, params.thresholdV),
+      dcVoltageV: Number(params.dcVoltageV.toFixed(1)),
+      dcCurrentA: Number(params.dcCurrentA.toFixed(2)),
+      acVoltageV: Number(params.acVoltageV.toFixed(1)),
+      acCurrentA: Number(params.acCurrentA.toFixed(2)),
+      pv1VoltageV: Number(params.pv1VoltageV.toFixed(1)),
+      pv1CurrentA: Number(params.pv1CurrentA.toFixed(2)),
+      pv2VoltageV: Number(params.pv2VoltageV.toFixed(1)),
+      pv2CurrentA: Number(params.pv2CurrentA.toFixed(2)),
+      efficiencyPct: Number(params.efficiencyPct.toFixed(1)),
+      inverterTempC: Number(params.inverterTempC.toFixed(1)),
+      gridFrequencyHz: Number(params.gridFrequencyHz.toFixed(2)),
+      loggerSignalPct: Math.round(params.loggerSignalPct),
+      isGenerating,
+      liveStatus,
+      voltageThresholdV: params.thresholdV,
+    },
+  };
+}
+
+async function buildFallbackLivePayload(
+  userId: string,
+  stale: boolean
+): Promise<LiveTelemetryPayload> {
+  const ist = getIstParts();
+  const [config, latestLog, latestReading, todaySummary] = await Promise.all([
+    prisma.plantConfig.upsert({
+      where: { userId },
+      update: {},
+      create: { userId },
+    }),
+    prisma.telemetryLog.findFirst({
+      where: { userId, dateStr: ist.dateStr },
+      orderBy: { minuteKey: "desc" },
+    }),
+    prisma.telemetryReading.findFirst({
+      where: { userId },
+      orderBy: { timestamp: "desc" },
+    }),
+    prisma.dailySummary.findUnique({ where: { userId_date: { userId, date: ist.dateStr } } }),
+  ]);
+
+  const useLog =
+    latestLog &&
+    (!latestReading || latestLog.timestamp.getTime() >= latestReading.timestamp.getTime());
+  const hasData = Boolean(latestLog || latestReading);
+
+  return buildLivePayloadFromMetrics({
+    ok: true,
+    deyeConnected: Boolean(config.deyeAccessToken && config.stationId),
+    cached: false,
+    stale,
+    now: new Date(),
+    inverterTs: (useLog ? latestLog?.timestamp : latestReading?.timestamp) ?? new Date(),
+    powerW: useLog ? latestLog!.generationPowerW : latestReading?.powerW ?? 0,
+    gridPowerW: useLog ? latestLog!.gridPowerW : latestReading?.exportPowerW ?? 0,
+    purchasePowerW: useLog ? latestLog!.purchasePowerW : latestReading?.importPowerW ?? 0,
+    consumptionPowerW: useLog
+      ? latestLog!.consumptionPowerW
+      : latestReading?.consumptionPowerW ?? 0,
+    todayKwh:
+      latestLog?.todayKwh ??
+      todaySummary?.generationKwh ??
+      latestReading?.dayEnergyKwh ??
+      0,
+    totalEnergyKwh: Math.max(config.lifetimeTotalKwh, latestReading?.totalEnergyKwh ?? 0),
+    gridVoltageV: useLog ? latestLog!.gridVoltageV : latestReading?.gridVoltageV ?? 0,
+    gridCurrentA: useLog ? latestLog!.gridCurrentA : latestReading?.gridCurrentA ?? 0,
+    dcVoltageV: useLog ? latestLog!.dcVoltageV : latestReading?.dcVoltageV ?? 0,
+    dcCurrentA: useLog ? latestLog!.dcCurrentA : latestReading?.dcCurrentA ?? 0,
+    acVoltageV: latestReading?.acVoltageV ?? (useLog ? latestLog!.gridVoltageV : 0),
+    acCurrentA: latestReading?.acCurrentA ?? (useLog ? latestLog!.gridCurrentA : 0),
+    pv1VoltageV: latestReading?.pv1VoltageV ?? 0,
+    pv1CurrentA: latestReading?.pv1CurrentA ?? 0,
+    pv2VoltageV: latestReading?.pv2VoltageV ?? 0,
+    pv2CurrentA: latestReading?.pv2CurrentA ?? 0,
+    efficiencyPct: latestReading?.efficiencyPct ?? 0,
+    inverterTempC: latestReading?.inverterTempC ?? 28,
+    gridFrequencyHz: latestReading?.gridFrequencyHz ?? 50.0,
+    loggerSignalPct: latestReading?.loggerSignalPct ?? 90,
+    warningV: config.voltageWarning,
+    thresholdV: config.voltageThreshold,
+    hasData,
+  });
+}
+
+export async function fetchLiveDeyeTelemetry(
+  userId: string,
+  options?: { bypassCache?: boolean }
+): Promise<LiveTelemetryPayload> {
+  const cache = getLiveCacheState(userId);
+  const nowMs = Date.now();
+
+  if (
+    !options?.bypassCache &&
+    cache.payload &&
+    nowMs - cache.fetchedAtMs < LIVE_CACHE_TTL_MS
+  ) {
+    return { ...cache.payload, cached: true };
+  }
+
+  if (cache.inFlight) {
+    return cache.inFlight;
+  }
+
+  const run = async (): Promise<LiveTelemetryPayload> => {
+    try {
+      let tokenCheck = await ensureValidDeyeToken(userId);
+      if (!tokenCheck.ok) {
+        const fb = await buildFallbackLivePayload(userId, true);
+        cache.fetchedAtMs = Date.now();
+        cache.payload = fb;
+        return fb;
+      }
+
+      let { config, token } = tokenCheck;
+      const { baseUrl } = resolveDeyeCredentials(config);
+
+      if (!config.stationId || !config.inverterSn) {
+        const stationResp = await postDeyeJson(
+          `${baseUrl}/station/listWithDevice`,
+          { page: 1, size: 20 },
+          token
+        );
+        const discovered = extractStationAndDevices(stationResp.json);
+        if (discovered) {
+          config = await prisma.plantConfig.update({
+            where: { userId },
+            data: {
+              stationId: discovered.stationId ?? config.stationId,
+              inverterSn: discovered.inverterSn ?? config.inverterSn,
+              loggerSn: discovered.loggerSn ?? config.loggerSn,
+              plantStartDate: discovered.startDate ?? config.plantStartDate,
+            },
+          });
+        }
+      }
+
+      if (!config.stationId) {
+        const fb = await buildFallbackLivePayload(userId, true);
+        cache.fetchedAtMs = Date.now();
+        cache.payload = fb;
+        return fb;
+      }
+
+      const stationIdNum = Number(config.stationId);
+      const stationIdPayload = Number.isNaN(stationIdNum) ? config.stationId : stationIdNum;
+
+      const fetchPair = async (tok: string) =>
+        Promise.all([
+          postDeyeJson(`${baseUrl}/station/latest`, { stationId: stationIdPayload }, tok),
+          config.inverterSn
+            ? postDeyeJson(
+                `${baseUrl}/device/latest`,
+                { deviceList: [config.inverterSn], deviceType: "INVERTER" },
+                tok
+              )
+            : Promise.resolve({
+                ok: true,
+                status: 200,
+                json: {} as Record<string, unknown>,
+                rawText: "",
+              }),
+        ]);
+
+      let [stLatestResp, devLatestResp] = await fetchPair(token);
+
+      // Handle unexpected early token expiry from Deye Cloud by refreshing token once
+      const tokenExpired =
+        stLatestResp.status === 401 ||
+        devLatestResp.status === 401 ||
+        String(stLatestResp.json.code ?? "") === "2101018" ||
+        String(devLatestResp.json.code ?? "") === "2101018";
+
+      if (tokenExpired && config.deyeAccount && config.deyePasswordHash) {
+        await prisma.plantConfig.update({
+          where: { userId },
+          data: { deyeAccessToken: null, deyeTokenExpiresAt: null },
+        });
+        tokenCheck = await ensureValidDeyeToken(userId);
+        if (tokenCheck.ok) {
+          token = tokenCheck.token;
+          config = tokenCheck.config;
+          [stLatestResp, devLatestResp] = await fetchPair(token);
+        }
+      }
+
+      const stationOk = stLatestResp.ok && isDeyeSuccess(stLatestResp.json);
+      const deviceOk = config.inverterSn
+        ? devLatestResp.ok && isDeyeSuccess(devLatestResp.json)
+        : false;
+
+      if (!stationOk && !deviceOk) {
+        const fb = await buildFallbackLivePayload(userId, true);
+        cache.fetchedAtMs = Date.now();
+        cache.payload = fb;
+        return fb;
+      }
+
+      const live = parseDeyeDeviceTelemetry(devLatestResp.json, stLatestResp.json);
+      const now = new Date();
+      const ist = getIstParts(now);
+
+      // Record clean 1-minute bucketed snapshot keyed by IST date + HH:mm
+      await recordMinuteTelemetryLog(userId, live, ist.dateStr, ist.hour, ist.minute);
+
+      // Update TelemetryReading only when inverter collection minute or primary metrics change
+      const roundedLiveTs = new Date(
+        Math.floor(live.timestamp.getTime() / 60_000) * 60_000
+      );
+      const writeKey = `${roundedLiveTs.getTime()}_${live.powerW}_${live.gridVoltageV}_${live.dayEnergyKwh}`;
+      const dbUpdates: Promise<unknown>[] = [];
+
+      if (cache.lastReadingWriteKey !== writeKey) {
+        cache.lastReadingWriteKey = writeKey;
+        dbUpdates.push(
+          prisma.telemetryReading.upsert({
+            where: {
+              userId_timestamp: {
+                userId,
+                timestamp: roundedLiveTs,
+              },
+            },
+            update: {
+              ...live,
+              timestamp: roundedLiveTs,
+              source: "deye",
+            },
+            create: {
+              ...live,
+              userId,
+              timestamp: roundedLiveTs,
+              source: "deye",
+            },
+          })
+        );
+      }
+
+      if (live.gridVoltageV >= config.voltageWarning) {
+        dbUpdates.push(
+          detectAndStoreVoltageEvent({
+            userId,
+            timestamp: now,
+            gridVoltageV: live.gridVoltageV,
+            powerW: live.powerW,
+            warningV: config.voltageWarning,
+            thresholdV: config.voltageThreshold,
+            source: "deye",
+          })
+        );
+      }
+
+      const existingDay = await prisma.dailySummary.findUnique({
+        where: { userId_date: { userId, date: ist.dateStr } },
+      });
+      if (
+        !existingDay ||
+        live.dayEnergyKwh > existingDay.generationKwh ||
+        live.powerW > existingDay.peakPowerW ||
+        live.gridVoltageV > existingDay.peakVoltageV
+      ) {
+        const gen = Math.max(live.dayEnergyKwh, existingDay?.generationKwh ?? 0);
+        const exp = existingDay?.exportKwh ?? Number((gen * 0.65).toFixed(2));
+        const imp = existingDay?.importKwh ?? 0;
+        const savings = computeEnergySavingsInr(
+          gen,
+          exp,
+          imp,
+          config.importTariffInr,
+          config.exportTariffInr
+        );
+        dbUpdates.push(
+          prisma.dailySummary.upsert({
+            where: { userId_date: { userId, date: ist.dateStr } },
+            update: {
+              generationKwh: gen,
+              peakPowerW: Math.max(live.powerW, existingDay?.peakPowerW ?? 0),
+              peakVoltageV: Math.max(live.gridVoltageV, existingDay?.peakVoltageV ?? 0),
+              savingsInr: Math.max(savings, existingDay?.savingsInr ?? 0),
+            },
+            create: {
+              userId,
+              date: ist.dateStr,
+              generationKwh: gen,
+              exportKwh: exp,
+              importKwh: imp,
+              consumptionKwh: Math.max(0, gen - exp + imp),
+              peakPowerW: live.powerW,
+              peakVoltageV: live.gridVoltageV,
+              savingsInr: savings,
+              isCompleted: false,
+              source: "deye",
+            },
+          })
+        );
+      }
+
+      if (
+        !config.lastSyncedAt ||
+        now.getTime() - config.lastSyncedAt.getTime() > 60_000 ||
+        live.totalEnergyKwh > config.lifetimeTotalKwh
+      ) {
+        dbUpdates.push(
+          prisma.plantConfig.update({
+            where: { userId },
+            data: {
+              lastSyncedAt: now,
+              deyeLastError: null,
+              lifetimeTotalKwh: Math.max(config.lifetimeTotalKwh, live.totalEnergyKwh),
+            },
+          })
+        );
+      }
+
+      if (dbUpdates.length > 0) {
+        await Promise.all(dbUpdates);
+      }
+
+      const payload = buildLivePayloadFromMetrics({
+        ok: true,
+        deyeConnected: true,
+        cached: false,
+        stale: false,
+        now,
+        inverterTs: live.timestamp,
+        powerW: live.powerW,
+        gridPowerW: live.exportPowerW,
+        purchasePowerW: live.importPowerW,
+        consumptionPowerW: live.consumptionPowerW,
+        todayKwh: live.dayEnergyKwh,
+        totalEnergyKwh: Math.max(config.lifetimeTotalKwh, live.totalEnergyKwh),
+        gridVoltageV: live.gridVoltageV,
+        gridCurrentA: live.gridCurrentA,
+        dcVoltageV: live.dcVoltageV,
+        dcCurrentA: live.dcCurrentA,
+        acVoltageV: live.acVoltageV,
+        acCurrentA: live.acCurrentA,
+        pv1VoltageV: live.pv1VoltageV,
+        pv1CurrentA: live.pv1CurrentA,
+        pv2VoltageV: live.pv2VoltageV,
+        pv2CurrentA: live.pv2CurrentA,
+        efficiencyPct: live.efficiencyPct,
+        inverterTempC: live.inverterTempC,
+        gridFrequencyHz: live.gridFrequencyHz,
+        loggerSignalPct: live.loggerSignalPct,
+        warningV: config.voltageWarning,
+        thresholdV: config.voltageThreshold,
+        hasData: true,
+      });
+
+      cache.fetchedAtMs = Date.now();
+      cache.payload = payload;
+      return payload;
+    } catch (err) {
+      console.error("Live telemetry fetch error:", err);
+      const fb = await buildFallbackLivePayload(userId, true);
+      cache.fetchedAtMs = Date.now();
+      cache.payload = fb;
+      return fb;
+    }
+  };
+
+  const promise = run().finally(() => {
+    cache.inFlight = undefined;
+  });
+  cache.inFlight = promise;
+  return promise;
+}

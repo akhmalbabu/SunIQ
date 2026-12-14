@@ -1,0 +1,672 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  ArrowLeft,
+  ArrowRight,
+  Calendar,
+  ChevronDown,
+  ChevronUp,
+  CloudSun,
+  Cpu,
+  IndianRupee,
+  RefreshCw,
+  Sun,
+  TrendingUp,
+  Wifi,
+  Zap,
+} from "lucide-react";
+import { MetricCard } from "@/components/MetricCard";
+import { PageLoader } from "@/components/PageLoader";
+import { PowerFlowCard } from "@/components/PowerFlowCard";
+import { AnalysisSection } from "@/components/AnalysisSection";
+import { EnvironmentalBenefitsSection } from "@/components/EnvironmentalBenefitsSection";
+import {
+  CombinedChartPoint,
+  CombinedSolarChart,
+} from "@/components/CombinedSolarChart";
+import { useLiveTelemetry } from "@/components/LiveTelemetryProvider";
+import { mergeLivePointChronological } from "@/lib/live-chart-merge";
+import { shiftIstDate } from "@/lib/time";
+
+interface DashboardSnapshot {
+  powerFlow: {
+    generationPowerW: number;
+    consumptionPowerW: number;
+    exportPowerW: number;
+    importPowerW: number;
+    lastUpdated12h: string;
+  };
+  environmental: {
+    lifetimeTotalKwh: number;
+    co2AvoidedKg: number;
+    treesPlanted: number;
+    coalSavedKg: number;
+  };
+  navigation: {
+    selectedDate: string;
+    todayDate: string;
+    isToday: boolean;
+    selectedDateLabel: string;
+    plantStartDate: string | null;
+    totalSyncedDays: number;
+  };
+  config: {
+    plantName: string;
+    capacityKw: number;
+    deyeConnected: boolean;
+    efficiencyCalFactor: number;
+    voltageWarning: number;
+    voltageThreshold: number;
+    stationId: string | null;
+    inverterSn: string | null;
+    loggerSn: string | null;
+    plantStartDate: string | null;
+    lifetimeTotalKwh: number;
+    lastSyncedLabel: string;
+  };
+  overview: {
+    row1: {
+      livePowerW: number;
+      liveStatus: string;
+      hasLiveReading?: boolean;
+      isGenerating: boolean;
+      dayEnergyKwh: number;
+      todayPeakPowerW: number;
+      todayPredictedKwh: number;
+      todayAvgCloudCoverPct: number;
+      todayPeakWindow12h: string;
+    };
+    row2: {
+      gridVoltageV: number;
+      gridCurrentA: number;
+      voltageStatus: {
+        level: "normal" | "warning" | "overvoltage";
+        label: string;
+        shortLabel: string;
+        textColorClass: string;
+      };
+      todayPeakVoltageV: number;
+      dcVoltageV: number;
+      dcCurrentA: number;
+      todayPeakDcV: number;
+      todayPeakDcA: number;
+      acVoltageV: number;
+      acCurrentA: number;
+      todayPeakAcA: number;
+    };
+    row3: {
+      thisMonthProductionKwh: number;
+      thisMonthPredictedKwh: number;
+      thisYearProductionKwh: number;
+      selectedMonthLabel: string;
+      selectedYearLabel: string;
+      elapsedMonthDays: number;
+      daysInMonth: number;
+    };
+    chartSeries: CombinedChartPoint[];
+    row5: {
+      todaySavedInr: number;
+      dayEnergyKwh: number;
+      thisMonthSavedInr: number;
+      thisYearSavedInr: number;
+      totalSavedInr: number;
+      lifetimeAnchorKwh: number;
+    };
+    technicalDetails: {
+      pv1VoltageV: number;
+      pv1CurrentA: number;
+      pv2VoltageV: number;
+      pv2CurrentA: number;
+      efficiencyPct: number;
+      inverterTempC: number;
+      gridFrequencyHz: number;
+      loggerSignalPct: number;
+      lastReadingTime12h: string;
+      rawJson: string | null;
+    };
+  };
+}
+
+function formatInr(val: number): string {
+  return `₹${Math.round(val).toLocaleString("en-IN")}`;
+}
+
+function formatLivePower(watts: number): string {
+  if (watts >= 1000) {
+    return `${(watts / 1000).toFixed(2)} kW`;
+  }
+  return `${Math.round(watts).toLocaleString("en-IN")} W`;
+}
+
+export default function OverviewClient() {
+  const { liveData, refreshLive } = useLiveTelemetry();
+  const [data, setData] = useState<DashboardSnapshot | null>(null);
+  const selectedDateRef = useRef<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [dateBusy, setDateBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [techOpen, setTechOpen] = useState(false);
+  const [rawOpen, setRawOpen] = useState(false);
+
+  const fetchDashboard = useCallback(
+    async (opts?: { targetDate?: string | null; forceRefresh?: boolean; isDateSwitch?: boolean }) => {
+      try {
+        if (opts?.forceRefresh) setRefreshing(true);
+        if (opts?.isDateSwitch) setDateBusy(true);
+
+        const params = new URLSearchParams();
+        const dt = opts?.targetDate ?? selectedDateRef.current;
+        if (dt) params.set("date", dt);
+        if (opts?.forceRefresh) params.set("refresh", "1");
+
+        const query = params.toString();
+        const url = query ? `/api/dashboard?${query}` : "/api/dashboard";
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) {
+          const json = (await res.json()) as DashboardSnapshot;
+          selectedDateRef.current = json.navigation.selectedDate;
+          setData(json);
+        }
+        if (opts?.forceRefresh) {
+          void refreshLive();
+        }
+      } finally {
+        setLoading(false);
+        setDateBusy(false);
+        setRefreshing(false);
+      }
+    },
+    [refreshLive]
+  );
+
+  useEffect(() => {
+    void fetchDashboard({ forceRefresh: false });
+    const interval = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void fetchDashboard({ forceRefresh: false });
+      }
+    }, 60_000);
+    return () => clearInterval(interval);
+  }, [fetchDashboard]);
+
+  const handleStepDay = (deltaDays: number) => {
+    if (!data) return;
+    const nextDate = shiftIstDate(data.navigation.selectedDate, deltaDays);
+    if (nextDate > data.navigation.todayDate) return;
+    selectedDateRef.current = nextDate;
+    void fetchDashboard({ targetDate: nextDate, isDateSwitch: true });
+  };
+
+  if (loading || !data) {
+    return <PageLoader cards={6} />;
+  }
+
+  const { navigation, config, overview } = data;
+  const liveOverlay = liveData && liveData.ok && !liveData.stale ? liveData : null;
+  const isToday = navigation.isToday;
+
+  const effectivePowerFlow = liveOverlay ? liveOverlay.powerFlow : data.powerFlow;
+  const row1 = liveOverlay
+    ? {
+        ...overview.row1,
+        livePowerW: liveOverlay.metrics.generationPowerW,
+        liveStatus: liveOverlay.metrics.liveStatus,
+        hasLiveReading: true,
+        isGenerating: liveOverlay.metrics.isGenerating,
+        dayEnergyKwh: isToday
+          ? Math.max(overview.row1.dayEnergyKwh, liveOverlay.metrics.todayKwh)
+          : overview.row1.dayEnergyKwh,
+        todayPeakPowerW: isToday
+          ? Math.max(overview.row1.todayPeakPowerW, liveOverlay.metrics.generationPowerW)
+          : overview.row1.todayPeakPowerW,
+      }
+    : overview.row1;
+
+  const row2 = liveOverlay
+    ? {
+        ...overview.row2,
+        gridVoltageV: liveOverlay.metrics.gridVoltageV,
+        gridCurrentA: liveOverlay.metrics.gridCurrentA,
+        voltageStatus: liveOverlay.metrics.voltageStatus,
+        todayPeakVoltageV: Math.max(
+          overview.row2.todayPeakVoltageV,
+          liveOverlay.metrics.gridVoltageV
+        ),
+        dcVoltageV: liveOverlay.metrics.dcVoltageV,
+        dcCurrentA: liveOverlay.metrics.dcCurrentA,
+        todayPeakDcV: Math.max(overview.row2.todayPeakDcV, liveOverlay.metrics.dcVoltageV),
+        todayPeakDcA: Math.max(overview.row2.todayPeakDcA, liveOverlay.metrics.dcCurrentA),
+        acVoltageV: liveOverlay.metrics.acVoltageV,
+        acCurrentA: liveOverlay.metrics.acCurrentA,
+        todayPeakAcA: Math.max(overview.row2.todayPeakAcA, liveOverlay.metrics.acCurrentA),
+      }
+    : overview.row2;
+
+  const row3 = overview.row3;
+  const row5 = overview.row5;
+
+  const chartSeries =
+    isToday && liveOverlay && liveOverlay.dateStr === navigation.selectedDate
+      ? mergeLivePointChronological(
+          overview.chartSeries,
+          liveOverlay.minuteKey,
+          360,
+          1140,
+          ({ prev, next }) => ({
+            timeKey: liveOverlay.minuteKey,
+            timeLabel: liveOverlay.timeLabel,
+            actualPowerW: liveOverlay.metrics.generationPowerW,
+            predictedPowerW:
+              prev && next
+                ? Math.round((prev.predictedPowerW + next.predictedPowerW) / 2)
+                : prev?.predictedPowerW ?? next?.predictedPowerW ?? 0,
+            gridVoltageV: liveOverlay.metrics.gridVoltageV,
+            voltageThresholdV: config.voltageThreshold,
+          }),
+          (existing) => ({
+            ...existing,
+            actualPowerW: liveOverlay.metrics.generationPowerW,
+            gridVoltageV: liveOverlay.metrics.gridVoltageV,
+          })
+        )
+      : overview.chartSeries;
+
+  const technicalDetails = liveOverlay
+    ? {
+        ...overview.technicalDetails,
+        pv1VoltageV: liveOverlay.metrics.pv1VoltageV,
+        pv1CurrentA: liveOverlay.metrics.pv1CurrentA,
+        pv2VoltageV: liveOverlay.metrics.pv2VoltageV,
+        pv2CurrentA: liveOverlay.metrics.pv2CurrentA,
+        efficiencyPct: liveOverlay.metrics.efficiencyPct,
+        inverterTempC: liveOverlay.metrics.inverterTempC,
+        gridFrequencyHz: liveOverlay.metrics.gridFrequencyHz,
+        loggerSignalPct: liveOverlay.metrics.loggerSignalPct,
+        lastReadingTime12h: liveOverlay.inverterTime12h,
+      }
+    : overview.technicalDetails;
+
+  const lastSyncedDisplay = liveOverlay
+    ? liveOverlay.lastSyncedLabel
+    : config.lastSyncedLabel;
+  const hasReadings =
+    row1.hasLiveReading !== false &&
+    (row2.gridVoltageV > 0 || row1.livePowerW > 0 || row1.dayEnergyKwh > 0);
+
+  const voltTone =
+    row2.voltageStatus.level === "overvoltage"
+      ? "red"
+      : row2.voltageStatus.level === "warning"
+      ? "amber"
+      : "emerald";
+
+  const monthProgressPct =
+    row3.thisMonthPredictedKwh > 0
+      ? Math.min(100, Math.round((row3.thisMonthProductionKwh / row3.thisMonthPredictedKwh) * 100))
+      : 0;
+
+  const dayVsPredPct =
+    row1.todayPredictedKwh > 0
+      ? Math.round(((row1.dayEnergyKwh - row1.todayPredictedKwh) / row1.todayPredictedKwh) * 100)
+      : 0;
+
+  return (
+    <div className="space-y-4">
+      {/* Compact Header */}
+      <div className="flex items-center justify-between gap-2 min-w-0">
+        <div className="min-w-0">
+          <h1 className="text-base sm:text-lg font-semibold tracking-tight text-slate-900 dark:text-zinc-50 truncate">
+            {config.plantName} · {config.capacityKw} kW
+          </h1>
+          <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 truncate tabular-nums">
+            {lastSyncedDisplay}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => fetchDashboard({ forceRefresh: true })}
+          disabled={refreshing}
+          className="liquid-press shrink-0 inline-flex items-center gap-1.5 rounded-xl liquid-subcard px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 disabled:opacity-60"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 ${refreshing ? "animate-spin" : ""}`} />
+          <span>{refreshing ? "Syncing" : "Sync"}</span>
+        </button>
+      </div>
+
+      {/* 1. Animated Live Power Flow */}
+      <PowerFlowCard
+        generationPowerW={effectivePowerFlow.generationPowerW}
+        consumptionPowerW={effectivePowerFlow.consumptionPowerW}
+        exportPowerW={effectivePowerFlow.exportPowerW}
+        importPowerW={effectivePowerFlow.importPowerW}
+        lastUpdated12h={effectivePowerFlow.lastUpdated12h}
+        deyeConnected={config.deyeConnected}
+      />
+
+      {/* Previous / Next Day Switcher */}
+      <div className="rounded-2xl liquid-card px-2.5 sm:px-3 py-2 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => handleStepDay(-1)}
+          disabled={dateBusy}
+          className="liquid-press shrink-0 inline-flex items-center gap-1 rounded-xl liquid-subcard px-2.5 py-1.5 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-zinc-200 disabled:opacity-50"
+        >
+          <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+          <span>Previous</span>
+        </button>
+
+        <div className="text-center min-w-0 px-1 text-[11px] min-[375px]:text-xs sm:text-sm font-semibold text-slate-900 dark:text-zinc-50 tabular-nums truncate">
+          {dateBusy ? "Loading..." : navigation.selectedDateLabel}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => handleStepDay(1)}
+          disabled={isToday || dateBusy}
+          className="liquid-press shrink-0 inline-flex items-center gap-1 rounded-xl liquid-subcard px-2.5 py-1.5 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-zinc-200 disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <span>Next</span>
+          <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+        </button>
+      </div>
+
+      {/* Responsive 2-Column Mobile & 3-Column Desktop Grid */}
+      <section aria-label="Solar Overview Metrics and Chart">
+        <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4 items-stretch">
+          {/* 1: Live Solar Output */}
+          <MetricCard
+            label="Live Solar"
+            value={hasReadings ? formatLivePower(row1.livePowerW) : "--"}
+            badgeText={row1.isGenerating ? "LIVE" : row1.liveStatus}
+            badgeTone={row1.isGenerating ? "emerald" : "neutral"}
+            valueToneClass={
+              row1.isGenerating
+                ? "text-emerald-600 dark:text-emerald-400"
+                : "text-slate-900 dark:text-zinc-50"
+            }
+            statusLine={`Peak ${row1.todayPeakPowerW.toLocaleString("en-IN")}W`}
+            icon={<Zap className="h-3.5 w-3.5 text-emerald-600" />}
+            className="lg:order-1"
+          />
+
+          {/* 2: Total Day Output */}
+          <MetricCard
+            label={isToday ? "Today Output" : "Day Output"}
+            value={`${row1.dayEnergyKwh.toFixed(2)} kWh`}
+            statusLine={
+              row1.todayPredictedKwh > 0
+                ? `${dayVsPredPct >= 0 ? "+" : ""}${dayVsPredPct}% vs target`
+                : navigation.selectedDate
+            }
+            statusToneClass={
+              dayVsPredPct >= -5
+                ? "text-emerald-600 dark:text-emerald-400"
+                : "text-slate-500 dark:text-zinc-400"
+            }
+            icon={<Sun className="h-3.5 w-3.5 text-amber-500" />}
+            className="lg:order-2"
+          />
+
+          {/* 3: AI Predicted */}
+          <MetricCard
+            label="AI Predicted"
+            value={`${row1.todayPredictedKwh.toFixed(2)} kWh`}
+            statusLine={row1.todayPeakWindow12h}
+            icon={<CloudSun className="h-3.5 w-3.5 text-emerald-600" />}
+            className="lg:order-3"
+          />
+
+          {/* 4: L1 Grid V & A */}
+          <MetricCard
+            label="L1 Grid V & A"
+            value={
+              row2.gridVoltageV > 0
+                ? `${row2.gridVoltageV.toFixed(1)}V · ${row2.gridCurrentA.toFixed(1)}A`
+                : "--"
+            }
+            badgeText={
+              row2.voltageStatus.level === "overvoltage"
+                ? "264V!"
+                : row2.voltageStatus.level === "warning"
+                ? "WARN"
+                : "LIVE"
+            }
+            badgeTone={voltTone}
+            valueToneClass={row2.voltageStatus.textColorClass}
+            statusToneClass={row2.voltageStatus.textColorClass}
+            statusLine={`Peak ${row2.todayPeakVoltageV.toFixed(1)}V`}
+            icon={<Activity className="h-3.5 w-3.5 text-emerald-600" />}
+            className="lg:order-4"
+          />
+
+          {/* 5: Solar DC V & A */}
+          <MetricCard
+            label="Solar DC"
+            value={
+              hasReadings
+                ? `${row2.dcVoltageV.toFixed(1)}V · ${row2.dcCurrentA.toFixed(1)}A`
+                : "--"
+            }
+            badgeText="LIVE"
+            badgeTone={row2.dcVoltageV > 10 ? "emerald" : "neutral"}
+            statusLine={`Peak ${row2.todayPeakDcV.toFixed(0)}V`}
+            icon={<Zap className="h-3.5 w-3.5 text-amber-500" />}
+            className="lg:order-5"
+          />
+
+          {/* 6: Solar AC V & A */}
+          <MetricCard
+            label="Solar AC"
+            value={
+              row2.acVoltageV > 0
+                ? `${row2.acVoltageV.toFixed(1)}V · ${row2.acCurrentA.toFixed(1)}A`
+                : "--"
+            }
+            badgeText="LIVE"
+            badgeTone={row2.acCurrentA > 0.1 ? "emerald" : "neutral"}
+            statusLine={`Peak ${row2.todayPeakAcA.toFixed(1)}A`}
+            icon={<Activity className="h-3.5 w-3.5 text-slate-500" />}
+            className="lg:order-6"
+          />
+
+          {/* 7: Month Output */}
+          <MetricCard
+            label="Month Output"
+            value={`${row3.thisMonthProductionKwh.toLocaleString("en-IN")} kWh`}
+            statusLine={row3.selectedMonthLabel}
+            icon={<Calendar className="h-3.5 w-3.5 text-emerald-600" />}
+            className="lg:order-7"
+          />
+
+          {/* 8: Month Predicted */}
+          <MetricCard
+            label="Month Target"
+            value={`${row3.thisMonthPredictedKwh.toLocaleString("en-IN")} kWh`}
+            statusLine={`${monthProgressPct}% achieved`}
+            statusToneClass="text-emerald-600 dark:text-emerald-400"
+            icon={<TrendingUp className="h-3.5 w-3.5 text-emerald-600" />}
+            className="lg:order-8"
+          />
+
+          {/* 9: Year Output */}
+          <MetricCard
+            label="Year Output"
+            value={`${row3.thisYearProductionKwh.toLocaleString("en-IN")} kWh`}
+            statusLine={row3.selectedYearLabel}
+            icon={<Sun className="h-3.5 w-3.5 text-emerald-600" />}
+            className="lg:order-9"
+          />
+
+          {/* 10: Today / Day Saved */}
+          <MetricCard
+            label={isToday ? "Today Saved" : "Day Saved"}
+            value={formatInr(row5.todaySavedInr)}
+            statusLine={`${row5.dayEnergyKwh.toFixed(2)} kWh`}
+            valueToneClass="text-emerald-600 dark:text-emerald-400"
+            icon={<IndianRupee className="h-3.5 w-3.5 text-emerald-600" />}
+            className="lg:order-11"
+          />
+
+          {/* 11: Combined Solar + Forecast + Grid Chart */}
+          <div className="col-span-2 lg:col-span-3 lg:order-10 min-w-0">
+            <CombinedSolarChart
+              data={chartSeries}
+              voltageThresholdV={config.voltageThreshold}
+            />
+          </div>
+
+          {/* 12: Month Saved */}
+          <MetricCard
+            label="Month Saved"
+            value={formatInr(row5.thisMonthSavedInr)}
+            statusLine={row3.selectedMonthLabel}
+            icon={<IndianRupee className="h-3.5 w-3.5 text-emerald-600" />}
+            className="lg:order-12"
+          />
+
+          {/* 13: Year Saved */}
+          <MetricCard
+            label="Year Saved"
+            value={formatInr(row5.thisYearSavedInr)}
+            statusLine={row3.selectedYearLabel}
+            icon={<IndianRupee className="h-3.5 w-3.5 text-emerald-600" />}
+            className="lg:order-13"
+          />
+
+          {/* 14: Lifetime Saved Highlight */}
+          <div className="col-span-2 lg:col-span-3 lg:order-14 min-w-0">
+            <MetricCard
+              label="Total Lifetime Saved"
+              value={formatInr(row5.totalSavedInr)}
+              badgeText="All-Time"
+              badgeTone="emerald"
+              highlight
+              valueToneClass="text-emerald-600 dark:text-emerald-400"
+              statusLine={`${Math.round(row5.lifetimeAnchorKwh).toLocaleString("en-IN")} kWh lifetime`}
+              icon={<IndianRupee className="h-3.5 w-3.5 text-emerald-600" />}
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* 3. Multi-Period Analysis Section */}
+      <AnalysisSection />
+
+      {/* 4. Environmental Benefits Section */}
+      <EnvironmentalBenefitsSection
+        lifetimeTotalKwh={data.environmental.lifetimeTotalKwh}
+      />
+
+      {/* 5. Collapsed Technical View Accordion */}
+      <section
+        aria-label="Technical View"
+        className="rounded-2xl liquid-card overflow-hidden"
+      >
+        <button
+          type="button"
+          onClick={() => setTechOpen((v) => !v)}
+          className="liquid-press w-full px-4 sm:px-5 py-3.5 flex items-center justify-between text-left"
+        >
+          <div className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-slate-500 dark:text-zinc-400" />
+            <span className="text-sm font-semibold text-slate-900 dark:text-zinc-50">
+              Technical View
+            </span>
+          </div>
+          {techOpen ? (
+            <ChevronUp className="h-4 w-4 text-slate-500" />
+          ) : (
+            <ChevronDown className="h-4 w-4 text-slate-500" />
+          )}
+        </button>
+
+        {techOpen && (
+          <div className="border-t border-white/40 dark:border-white/[0.08] p-4 sm:p-5 space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3">
+              <div className="rounded-xl liquid-subcard p-3">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+                  PV1 String
+                </div>
+                <div className="mt-1 text-sm font-semibold tabular-nums">
+                  {technicalDetails.pv1VoltageV.toFixed(1)}V · {technicalDetails.pv1CurrentA.toFixed(2)}A
+                </div>
+              </div>
+
+              <div className="rounded-xl liquid-subcard p-3">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+                  PV2 String
+                </div>
+                <div className="mt-1 text-sm font-semibold tabular-nums">
+                  {technicalDetails.pv2VoltageV.toFixed(1)}V · {technicalDetails.pv2CurrentA.toFixed(2)}A
+                </div>
+              </div>
+
+              <div className="rounded-xl liquid-subcard p-3">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+                  Efficiency
+                </div>
+                <div className="mt-1 text-sm font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {technicalDetails.efficiencyPct > 0
+                    ? `${technicalDetails.efficiencyPct.toFixed(1)}%`
+                    : "--"}
+                </div>
+              </div>
+
+              <div className="rounded-xl liquid-subcard p-3">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+                  Temp
+                </div>
+                <div className="mt-1 text-sm font-semibold tabular-nums">
+                  {technicalDetails.inverterTempC.toFixed(1)} °C
+                </div>
+              </div>
+
+              <div className="rounded-xl liquid-subcard p-3">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+                  Frequency
+                </div>
+                <div className="mt-1 text-sm font-semibold tabular-nums">
+                  {technicalDetails.gridFrequencyHz.toFixed(2)} Hz
+                </div>
+              </div>
+
+              <div className="rounded-xl liquid-subcard p-3">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 flex items-center gap-1">
+                  <Wifi className="h-3 w-3" /> Signal
+                </div>
+                <div className="mt-1 text-sm font-semibold tabular-nums">
+                  {technicalDetails.loggerSignalPct}%
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-zinc-400">
+              <div className="flex flex-wrap gap-3 tabular-nums">
+                <span>Station: {config.stationId || "--"}</span>
+                <span>SN: {config.inverterSn || "--"}</span>
+                <span>Cal: {config.efficiencyCalFactor.toFixed(2)}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRawOpen((v) => !v)}
+                className="liquid-press font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+              >
+                {rawOpen ? "Hide Raw JSON" : "Raw JSON"}
+              </button>
+            </div>
+
+            {rawOpen && (
+              <pre className="rounded-xl liquid-subcard p-3 text-[11px] font-mono overflow-x-auto text-slate-700 dark:text-zinc-300">
+                {technicalDetails.rawJson
+                  ? JSON.stringify(JSON.parse(technicalDetails.rawJson), null, 2)
+                  : JSON.stringify(technicalDetails, null, 2)}
+              </pre>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,280 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                  String               @id @default(cuid())
+  name                String
+  email               String               @unique
+  passwordHash        String
+  createdAt           DateTime             @default(now())
+  plantConfig         PlantConfig?
+  telemetryReadings   TelemetryReading[]
+  telemetryLogs       TelemetryLog[]
+  dailySummaries      DailySummary[]
+  monthlySummaries    MonthlySummary[]
+  yearlySummaries     YearlySummary[]
+  voltageEvents       VoltageEvent[]
+  inverterAlerts      InverterAlert[]
+  billingCalibrations BillingCalibration[]
+  weatherCache        WeatherCache?
+  hourlyAiReports     HourlyAiReport[]
+}
+
+model PlantConfig {
+  id                    String    @id @default(cuid())
+  userId                String    @unique
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  useMockData           Boolean   @default(false)
+  deyeBaseUrl           String    @default("https://india-developer.deyecloud.com/v1.0")
+  deyeAppId             String    @default("")
+  deyeAppSecret         String    @default("")
+  deyeAccount           String?
+  deyePasswordHash      String?
+  deyeAccessToken       String?
+  deyeTokenExpiresAt    DateTime?
+  deyeLastError         String?
+  stationId             String?
+  inverterSn            String?
+  loggerSn              String?
+  plantStartDate        String?
+  lifetimeTotalKwh      Float     @default(0)
+  plantName             String    @default("My Solar Plant")
+  capacityKw            Float     @default(5.0)
+  latitude              Float     @default(10.9647324)
+  longitude             Float     @default(75.9924238)
+  panelTilt             Float     @default(12.0)
+  panelAzimuth          Float     @default(-15.0)
+  efficiencyCalFactor   Float     @default(0.95)
+  calibrationNote       String?
+  geminiApiKey          String?
+  voltageNominal        Float     @default(230.0)
+  voltageWarning        Float     @default(258.0)
+  voltageThreshold      Float     @default(264.0)
+  billingResetDay       Int       @default(3)
+  importTariffInr       Float     @default(6.5)
+  exportTariffInr       Float     @default(3.2)
+  fixedMonthlyChargeInr Float     @default(150.0)
+  carriedForwardUnits   Float     @default(0.0)
+  installationCostInr   Float     @default(320000.0)
+  lastSyncedAt          DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model TelemetryReading {
+  id                String   @id @default(cuid())
+  userId            String
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  timestamp         DateTime
+  powerW            Float    @default(0)
+  dayEnergyKwh      Float    @default(0)
+  totalEnergyKwh    Float    @default(0)
+  gridVoltageV      Float    @default(230.0)
+  gridCurrentA      Float    @default(0)
+  gridFrequencyHz   Float    @default(50.0)
+  dcVoltageV        Float    @default(0)
+  dcCurrentA        Float    @default(0)
+  pv1VoltageV       Float    @default(0)
+  pv1CurrentA       Float    @default(0)
+  pv2VoltageV       Float    @default(0)
+  pv2CurrentA       Float    @default(0)
+  acVoltageV        Float    @default(230.0)
+  acCurrentA        Float    @default(0)
+  inverterTempC     Float    @default(34.0)
+  efficiencyPct     Float    @default(96.5)
+  loggerSignalPct   Int      @default(92)
+  exportPowerW      Float    @default(0)
+  importPowerW      Float    @default(0)
+  consumptionPowerW Float    @default(0)
+  source            String   @default("deye")
+  rawJson           String?
+  createdAt         DateTime @default(now())
+
+  @@unique([userId, timestamp])
+  @@index([userId, timestamp])
+}
+
+model TelemetryLog {
+  id                String   @id @default(cuid())
+  userId            String
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dateStr           String
+  minuteKey         String
+  timestamp         DateTime
+  generationPowerW  Float    @default(0)
+  gridPowerW        Float    @default(0)
+  purchasePowerW    Float    @default(0)
+  consumptionPowerW Float    @default(0)
+  todayKwh          Float    @default(0)
+  gridVoltageV      Float    @default(230.0)
+  gridCurrentA      Float    @default(0)
+  dcVoltageV        Float    @default(0)
+  dcCurrentA        Float    @default(0)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([userId, dateStr, minuteKey])
+  @@index([userId, dateStr, minuteKey])
+  @@index([userId, timestamp])
+}
+
+model DailySummary {
+  id               String   @id @default(cuid())
+  userId           String
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date             String
+  generationKwh    Float    @default(0)
+  exportKwh        Float    @default(0)
+  importKwh        Float    @default(0)
+  consumptionKwh   Float    @default(0)
+  predictedKwh     Float    @default(0)
+  peakPowerW       Float    @default(0)
+  peakVoltageV     Float    @default(230.0)
+  avgCloudCoverPct Float    @default(0)
+  savingsInr       Float    @default(0)
+  isCompleted      Boolean  @default(false)
+  source           String   @default("deye")
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@unique([userId, date])
+  @@index([userId, date])
+}
+
+model VoltageEvent {
+  id               String    @id @default(cuid())
+  userId           String
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  timestamp        DateTime
+  resolvedAt       DateTime?
+  peakVoltageV     Float
+  durationSec      Int       @default(0)
+  eventType        String    @default("overvoltage")
+  isDaytimeTrip    Boolean   @default(false)
+  estimatedLostKwh Float     @default(0)
+  title            String
+  explanation      String
+  tip              String
+  rawCode          String?
+  rawDetails       String?
+  source           String    @default("deye")
+  createdAt        DateTime  @default(now())
+
+  @@unique([userId, timestamp, peakVoltageV])
+  @@index([userId, timestamp])
+}
+
+model InverterAlert {
+  id          String    @id @default(cuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  externalId  String?
+  timestamp   DateTime
+  severity    String    @default("warning")
+  category    String    @default("grid")
+  title       String
+  explanation String
+  tip         String
+  rawCode     String?
+  rawDetails  String?
+  isRead      Boolean   @default(false)
+  resolvedAt  DateTime?
+  source      String    @default("deye")
+  createdAt   DateTime  @default(now())
+
+  @@unique([userId, externalId])
+  @@index([userId, timestamp])
+  @@index([userId, isRead])
+}
+
+model BillingCalibration {
+  id                String   @id @default(cuid())
+  userId            String
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cycleStart        String
+  cycleEnd          String
+  ksebImportKwh     Float    @default(0)
+  ksebExportKwh     Float    @default(0)
+  carriedForwardKwh Float    @default(0)
+  note              String?
+  calibratedAt      DateTime @default(now())
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([userId, cycleStart])
+}
+
+model WeatherCache {
+  id          String   @id @default(cuid())
+  userId      String   @unique
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cacheKey    String
+  payloadJson String
+  fetchedAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model MonthlySummary {
+  id             String   @id @default(cuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  yearMonth      String
+  generationKwh  Float    @default(0)
+  exportKwh      Float    @default(0)
+  importKwh      Float    @default(0)
+  consumptionKwh Float    @default(0)
+  savingsInr     Float    @default(0)
+  source         String   @default("deye")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([userId, yearMonth])
+  @@index([userId, yearMonth])
+}
+
+model YearlySummary {
+  id             String   @id @default(cuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  year           String
+  generationKwh  Float    @default(0)
+  exportKwh      Float    @default(0)
+  importKwh      Float    @default(0)
+  consumptionKwh Float    @default(0)
+  savingsInr     Float    @default(0)
+  source         String   @default("deye")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([userId, year])
+  @@index([userId, year])
+}
+
+model HourlyAiReport {
+  id                 String   @id @default(cuid())
+  userId             String
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dateStr            String
+  hourSlot           Int
+  timeLabel          String
+  status             String   @default("NORMAL")
+  actualPowerW       Float    @default(0)
+  predictedPowerW    Float    @default(0)
+  hourEnergyKwh      Float    @default(0)
+  peakGridVoltage    Float    @default(0)
+  cloudCoverPct      Float    @default(0)
+  whatHappenedMl     String
+  problemsDetectedMl String
+  solutionMl         String
+  notified           Boolean  @default(false)
+  createdAt          DateTime @default(now())
+
+  @@unique([userId, dateStr, hourSlot])
+  @@index([userId, dateStr])
+}

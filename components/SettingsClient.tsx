@@ -1,0 +1,865 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Compass,
+  Download,
+  History,
+  KeyRound,
+  LogIn,
+  LogOut,
+  Save,
+  Smartphone,
+  User,
+} from "lucide-react";
+import { BrandLogo } from "@/components/BrandLogo";
+import { PageLoader } from "@/components/PageLoader";
+import { useAuth } from "@/components/AuthProvider";
+import { usePwa } from "@/components/PwaManager";
+import { PlainAlertCard } from "@/components/PlainAlertCard";
+
+interface SettingsPayload {
+  deyeBaseUrl: string;
+  deyeAppId: string;
+  hasDeyeAppSecret?: boolean;
+  maskedDeyeAppSecret?: string;
+  deyeAccount: string;
+  deyeConnected: boolean;
+  deyeLastError: string | null;
+  stationId: string;
+  inverterSn: string;
+  loggerSn: string;
+  plantStartDate: string | null;
+  lifetimeTotalKwh: number;
+  syncedDaysCount: number;
+  plantName: string;
+  capacityKw: number;
+  latitude: number;
+  longitude: number;
+  panelTilt: number;
+  panelAzimuth: number;
+  efficiencyCalFactor: number;
+  hasGeminiKey: boolean;
+  maskedGeminiKey: string;
+  voltageNominal: number;
+  voltageWarning: number;
+  voltageThreshold: number;
+  billingResetDay: number;
+  importTariffInr: number;
+  exportTariffInr: number;
+  fixedMonthlyChargeInr: number;
+  carriedForwardUnits: number;
+  installationCostInr: number;
+  lastSyncedLabel: string;
+}
+
+const ROOF_PRESETS = [
+  {
+    id: "se",
+    label: "North Raised → South-East (12° tilt, -15°)",
+    tilt: 12,
+    azimuth: -15,
+  },
+  {
+    id: "south",
+    label: "North Raised → Due South (12° tilt, 0°)",
+    tilt: 12,
+    azimuth: 0,
+  },
+  {
+    id: "sw",
+    label: "North Raised → South-West (12° tilt, +15°)",
+    tilt: 12,
+    azimuth: 15,
+  },
+  {
+    id: "flat",
+    label: "Flat Roof (2° tilt, 0°)",
+    tilt: 2,
+    azimuth: 0,
+  },
+];
+
+function detectRoofPreset(tilt: number, azimuth: number): string {
+  const found = ROOF_PRESETS.find(
+    (p) => Math.abs(p.tilt - tilt) < 0.5 && Math.abs(p.azimuth - azimuth) < 0.5
+  );
+  return found ? found.id : "custom";
+}
+
+export default function SettingsPage() {
+  const { user, signOut, refreshAuth } = useAuth();
+  const { openInstallModal, isStandalone, isInstalled } = usePwa();
+
+  const [loading, setLoading] = useState(true);
+  const [deyeBaseUrl, setDeyeBaseUrl] = useState(
+    "https://india-developer.deyecloud.com/v1.0"
+  );
+  const [deyeAppId, setDeyeAppId] = useState("");
+  const [deyeAppSecret, setDeyeAppSecret] = useState("");
+  const [hasDeyeAppSecret, setHasDeyeAppSecret] = useState(false);
+  const [maskedDeyeAppSecret, setMaskedDeyeAppSecret] = useState("");
+  const [deyeAccount, setDeyeAccount] = useState("");
+  const [deyePassword, setDeyePassword] = useState("");
+  const [showDeveloperKeys, setShowDeveloperKeys] = useState(false);
+
+  const [deyeConnected, setDeyeConnected] = useState(false);
+  const [stationId, setStationId] = useState("");
+  const [inverterSn, setInverterSn] = useState("");
+  const [plantStartDate, setPlantStartDate] = useState<string | null>(null);
+  const [lifetimeTotalKwh, setLifetimeTotalKwh] = useState(0);
+  const [syncedDaysCount, setSyncedDaysCount] = useState(0);
+  const [lastSyncedLabel, setLastSyncedLabel] = useState("Awaiting Sync");
+
+  const [plantName, setPlantName] = useState("My Solar Plant");
+  const [capacityKw, setCapacityKw] = useState("5.0");
+  const [latitude, setLatitude] = useState("10.9647324");
+  const [longitude, setLongitude] = useState("75.9924238");
+  const [panelTilt, setPanelTilt] = useState("12");
+  const [panelAzimuth, setPanelAzimuth] = useState("-15");
+  const [roofPreset, setRoofPreset] = useState("se");
+
+  const [voltageWarning, setVoltageWarning] = useState("258");
+  const [voltageThreshold, setVoltageThreshold] = useState("264");
+  const [billingResetDay, setBillingResetDay] = useState("3");
+  const [importTariffInr, setImportTariffInr] = useState("6.5");
+  const [exportTariffInr, setExportTariffInr] = useState("3.2");
+  const [fixedMonthlyChargeInr, setFixedMonthlyChargeInr] = useState("150");
+  const [carriedForwardUnits, setCarriedForwardUnits] = useState("0");
+  const [installationCostInr, setInstallationCostInr] = useState("320000");
+  const [geminiApiKey, setGeminiApiKey] = useState("");
+  const [hasGeminiKey, setHasGeminiKey] = useState(false);
+  const [maskedGeminiKey, setMaskedGeminiKey] = useState("");
+  const [geminiSaveNotice, setGeminiSaveNotice] = useState<string | null>(null);
+
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [saveBusy, setSaveBusy] = useState(false);
+  const [statusBanner, setStatusBanner] = useState<{
+    type: "success" | "error";
+    title: string;
+    explanation?: string;
+    tip?: string;
+    rawCode?: string;
+    rawDetails?: string;
+  } | null>(null);
+
+  const loadSettings = useCallback(async () => {
+    try {
+      const res = await fetch("/api/settings", { cache: "no-store" });
+      if (!res.ok) return;
+      const s = (await res.json()) as SettingsPayload;
+      setDeyeConnected(Boolean(s.deyeConnected));
+      setDeyeBaseUrl(s.deyeBaseUrl);
+      setDeyeAppId(s.deyeAppId);
+      setHasDeyeAppSecret(Boolean(s.hasDeyeAppSecret));
+      setMaskedDeyeAppSecret(s.maskedDeyeAppSecret || "");
+      setDeyeAppSecret("");
+      setDeyeAccount(s.deyeAccount);
+      setStationId(s.stationId);
+      setInverterSn(s.inverterSn);
+      setPlantStartDate(s.plantStartDate);
+      setLifetimeTotalKwh(s.lifetimeTotalKwh);
+      setSyncedDaysCount(s.syncedDaysCount);
+      setLastSyncedLabel(s.lastSyncedLabel);
+      setPlantName(s.plantName);
+      setCapacityKw(String(s.capacityKw));
+      setLatitude(String(s.latitude));
+      setLongitude(String(s.longitude));
+      setPanelTilt(String(s.panelTilt));
+      setPanelAzimuth(String(s.panelAzimuth));
+      setRoofPreset(detectRoofPreset(s.panelTilt, s.panelAzimuth));
+      setVoltageWarning(String(s.voltageWarning));
+      setVoltageThreshold(String(s.voltageThreshold));
+      setBillingResetDay(String(s.billingResetDay));
+      setImportTariffInr(String(s.importTariffInr));
+      setExportTariffInr(String(s.exportTariffInr));
+      setFixedMonthlyChargeInr(String(s.fixedMonthlyChargeInr));
+      setCarriedForwardUnits(String(s.carriedForwardUnits ?? 0));
+      setInstallationCostInr(String(s.installationCostInr));
+      setHasGeminiKey(Boolean(s.hasGeminiKey));
+      setMaskedGeminiKey(s.maskedGeminiKey || "");
+      setGeminiApiKey("");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSettings();
+  }, [loadSettings]);
+
+  const handleDeyeLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginBusy(true);
+    setStatusBanner(null);
+
+    try {
+      const res = await fetch("/api/deye/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          baseUrl: deyeBaseUrl,
+          appId: deyeAppId,
+          ...(deyeAppSecret.trim() ? { appSecret: deyeAppSecret.trim() } : {}),
+          account: deyeAccount,
+          password: deyePassword,
+        }),
+      });
+
+      const json = (await res.json()) as {
+        success: boolean;
+        message: string;
+        translatedError?: {
+          title: string;
+          explanation: string;
+          tip: string;
+          rawCode?: string;
+          rawDetails?: string;
+        };
+      };
+
+      if (json.success) {
+        setDeyePassword("");
+        setStatusBanner({ type: "success", title: json.message });
+        await Promise.all([loadSettings(), refreshAuth()]);
+      } else {
+        setStatusBanner({
+          type: "error",
+          title: json.translatedError?.title || json.message || "Deye sign-in failed",
+          explanation: json.translatedError?.explanation,
+          tip: json.translatedError?.tip,
+          rawCode: json.translatedError?.rawCode,
+          rawDetails: json.translatedError?.rawDetails,
+        });
+      }
+    } catch {
+      setStatusBanner({
+        type: "error",
+        title: "Network error during Deye sign-in.",
+        explanation: "Could not connect to server.",
+        tip: "Check internet and retry.",
+      });
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleSyncPastData = async () => {
+    setSyncBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await fetch("/api/deye/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backfill: true }),
+      });
+      const json = (await res.json()) as {
+        success: boolean;
+        message: string;
+        plantStartDate?: string | null;
+        lifetimeTotalKwh?: number;
+        syncedDays?: number;
+        syncedMonths?: number;
+        syncedYears?: number;
+        translatedError?: {
+          title: string;
+          explanation: string;
+          tip: string;
+          rawCode?: string;
+          rawDetails?: string;
+        };
+      };
+
+      if (json.success) {
+        const startLabel = json.plantStartDate || plantStartDate || "start";
+        setStatusBanner({
+          type: "success",
+          title: `Synced ${json.syncedDays ?? 0} days since ${startLabel} (${Math.round(json.lifetimeTotalKwh ?? 0).toLocaleString("en-IN")} kWh lifetime).`,
+        });
+        await loadSettings();
+      } else {
+        setStatusBanner({
+          type: "error",
+          title: json.translatedError?.title || json.message,
+          explanation: json.translatedError?.explanation,
+          tip: json.translatedError?.tip,
+          rawCode: json.translatedError?.rawCode,
+          rawDetails: json.translatedError?.rawDetails,
+        });
+      }
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const handleRoofChange = (presetId: string) => {
+    setRoofPreset(presetId);
+    const found = ROOF_PRESETS.find((p) => p.id === presetId);
+    if (found) {
+      setPanelTilt(String(found.tilt));
+      setPanelAzimuth(String(found.azimuth));
+    }
+  };
+
+  const handleSavePlantSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaveBusy(true);
+    setStatusBanner(null);
+    setGeminiSaveNotice(null);
+
+    const submittedKey = geminiApiKey.trim();
+
+    try {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deyeBaseUrl,
+          deyeAppId,
+          ...(deyeAppSecret.trim() ? { deyeAppSecret: deyeAppSecret.trim() } : {}),
+          plantName,
+          capacityKw: Number(capacityKw),
+          latitude: Number(latitude),
+          longitude: Number(longitude),
+          panelTilt: Number(panelTilt),
+          panelAzimuth: Number(panelAzimuth),
+          voltageWarning: Number(voltageWarning),
+          voltageThreshold: Number(voltageThreshold),
+          billingResetDay: Number(billingResetDay),
+          importTariffInr: Number(importTariffInr),
+          exportTariffInr: Number(exportTariffInr),
+          fixedMonthlyChargeInr: Number(fixedMonthlyChargeInr),
+          carriedForwardUnits: Number(carriedForwardUnits),
+          installationCostInr: Number(installationCostInr),
+          ...(submittedKey ? { geminiApiKey: submittedKey } : {}),
+        }),
+      });
+
+      const json = (await res.json()) as {
+        success?: boolean;
+        hasGeminiKey?: boolean;
+        maskedGeminiKey?: string;
+        error?: string;
+      };
+
+      if (res.ok && json.success) {
+        setHasGeminiKey(Boolean(json.hasGeminiKey));
+        setMaskedGeminiKey(json.maskedGeminiKey || "");
+        setGeminiApiKey("");
+
+        if (submittedKey) {
+          setGeminiSaveNotice(`Gemini API Key Saved (${json.maskedGeminiKey || "active"}).`);
+        }
+
+        setStatusBanner({
+          type: "success",
+          title: submittedKey
+            ? `Settings & Gemini API Key saved (${json.maskedGeminiKey || "active"}).`
+            : "Settings saved.",
+        });
+        await Promise.all([loadSettings(), refreshAuth()]);
+      } else {
+        setStatusBanner({
+          type: "error",
+          title: json.error || "Unable to save settings.",
+        });
+      }
+    } finally {
+      setSaveBusy(false);
+    }
+  };
+
+  if (loading) {
+    return <PageLoader cards={3} />;
+  }
+
+  return (
+    <div className="space-y-4">
+      <h1 className="text-base sm:text-lg font-semibold tracking-tight text-slate-900 dark:text-zinc-50">
+        Settings
+      </h1>
+
+      {/* 0. Account & Sign Out */}
+      <section className="rounded-2xl liquid-card p-3.5 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-emerald-600 dark:text-emerald-400 shrink-0">
+            <User className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-slate-900 dark:text-zinc-50 truncate">
+              {user?.name || "Account"}
+            </div>
+            <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 truncate">
+              {user?.email || ""}
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void signOut()}
+          className="liquid-press inline-flex items-center gap-1.5 rounded-xl liquid-subcard px-3.5 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10 shrink-0"
+        >
+          <LogOut className="h-3.5 w-3.5" />
+          <span>Sign Out</span>
+        </button>
+      </section>
+
+      {statusBanner &&
+        (statusBanner.type === "success" ? (
+          <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 flex items-center gap-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+            <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+            <span>{statusBanner.title}</span>
+          </div>
+        ) : (
+          <PlainAlertCard
+            title={statusBanner.title}
+            explanation={statusBanner.explanation || "Check input values and retry."}
+            tip={statusBanner.tip || "Verify Deye login credentials."}
+            severity="warning"
+            rawCode={statusBanner.rawCode}
+            rawDetails={statusBanner.rawDetails}
+          />
+        ))}
+
+      {/* 1. Deye Cloud India */}
+      <section className="rounded-2xl liquid-card p-3.5 sm:p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandLogo variant="icon" size="sm" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-50">
+                Deye Cloud India
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate tabular-nums">
+                {deyeConnected
+                  ? `Station ${stationId} · SN ${inverterSn} · ${syncedDaysCount}d · ${Math.round(lifetimeTotalKwh).toLocaleString("en-IN")} kWh · ${lastSyncedLabel}`
+                  : "Sign in to sync live inverter data"}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <form onSubmit={handleDeyeLogin} className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Email or Mobile (+91)
+              </label>
+              <input
+                type="text"
+                value={deyeAccount}
+                onChange={(e) => setDeyeAccount(e.target.value)}
+                placeholder="email@example.com"
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs"
+                required
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Password
+              </label>
+              <input
+                type="password"
+                value={deyePassword}
+                onChange={(e) => setDeyePassword(e.target.value)}
+                placeholder="Deye password"
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs"
+                required
+              />
+            </div>
+          </div>
+
+          <div>
+            <button
+              type="button"
+              onClick={() => setShowDeveloperKeys((v) => !v)}
+              className="text-[11px] font-medium text-slate-500 hover:text-slate-700 dark:text-zinc-400"
+            >
+              {showDeveloperKeys ? "Hide API Keys" : "API Keys"}
+            </button>
+            {showDeveloperKeys && (
+              <div className="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-2.5 rounded-xl liquid-subcard p-3">
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-500 mb-1">
+                    Base URL
+                  </label>
+                  <input
+                    type="text"
+                    value={deyeBaseUrl}
+                    onChange={(e) => setDeyeBaseUrl(e.target.value)}
+                    className="w-full rounded-lg liquid-subcard px-2.5 py-1.5 text-[11px] font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-500 mb-1">
+                    App ID
+                  </label>
+                  <input
+                    type="text"
+                    value={deyeAppId}
+                    onChange={(e) => setDeyeAppId(e.target.value)}
+                    className="w-full rounded-lg liquid-subcard px-2.5 py-1.5 text-[11px] font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-500 mb-1">
+                    App Secret {hasDeyeAppSecret && maskedDeyeAppSecret ? `(${maskedDeyeAppSecret})` : ""}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={deyeAppSecret}
+                    onChange={(e) => setDeyeAppSecret(e.target.value)}
+                    placeholder={hasDeyeAppSecret ? "Saved — enter to replace" : "Enter App Secret"}
+                    className="w-full rounded-lg liquid-subcard px-2.5 py-1.5 text-[11px] font-mono"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <button
+              type="submit"
+              disabled={loginBusy}
+              className="liquid-press inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-medium px-3.5 py-2"
+            >
+              <LogIn className="h-3.5 w-3.5" />
+              {loginBusy ? "Signing In..." : "Login & Sync"}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSyncPastData}
+              disabled={syncBusy || !deyeConnected}
+              className="liquid-press inline-flex items-center gap-1.5 rounded-xl liquid-subcard disabled:opacity-50 text-slate-700 dark:text-zinc-200 text-xs font-medium px-3.5 py-2"
+            >
+              <History className={`h-3.5 w-3.5 text-emerald-600 ${syncBusy ? "animate-spin" : ""}`} />
+              {syncBusy ? "Syncing..." : "Sync All History (Since Start)"}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* 2 & 3. Grid Thresholds, Plant Profile, KSEB Billing & Gemini AI */}
+      <form onSubmit={handleSavePlantSettings} className="space-y-4">
+        <section className="rounded-2xl liquid-card p-3.5 sm:p-5 space-y-3.5">
+          <div className="flex items-center gap-2">
+            <Compass className="h-4 w-4 text-emerald-600" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-50">
+              Grid Over-Voltage &amp; Plant Settings
+            </h2>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Roof / Panel Direction
+              </label>
+              <select
+                value={roofPreset}
+                onChange={(e) => handleRoofChange(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs"
+              >
+                {ROOF_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+                <option value="custom">Custom Tilt &amp; Azimuth</option>
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                  Tilt (°)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  value={panelTilt}
+                  onChange={(e) => {
+                    setPanelTilt(e.target.value);
+                    setRoofPreset("custom");
+                  }}
+                  className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                  Azimuth (°)
+                </label>
+                <input
+                  type="number"
+                  step="1"
+                  value={panelAzimuth}
+                  onChange={(e) => {
+                    setPanelAzimuth(e.target.value);
+                    setRoofPreset("custom");
+                  }}
+                  className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Plant Name
+              </label>
+              <input
+                type="text"
+                value={plantName}
+                onChange={(e) => setPlantName(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Capacity (kW)
+              </label>
+              <input
+                type="number"
+                step="0.1"
+                value={capacityKw}
+                onChange={(e) => setCapacityKw(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Latitude
+              </label>
+              <input
+                type="number"
+                step="0.0000001"
+                value={latitude}
+                onChange={(e) => setLatitude(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Longitude
+              </label>
+              <input
+                type="number"
+                step="0.0000001"
+                value={longitude}
+                onChange={(e) => setLongitude(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Warning (V)
+              </label>
+              <input
+                type="number"
+                step="0.5"
+                value={voltageWarning}
+                onChange={(e) => setVoltageWarning(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Trip Limit (V)
+              </label>
+              <input
+                type="number"
+                step="0.5"
+                value={voltageThreshold}
+                onChange={(e) => setVoltageThreshold(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+          </div>
+        </section>
+
+        <section className="rounded-2xl liquid-card p-3.5 sm:p-5 space-y-3.5">
+          <div className="flex items-center gap-2">
+            <Save className="h-4 w-4 text-emerald-600" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-50">
+              KSEB Billing &amp; Tariff Settings
+            </h2>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Reset Day
+              </label>
+              <input
+                type="number"
+                min="1"
+                max="28"
+                value={billingResetDay}
+                onChange={(e) => setBillingResetDay(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Import (₹/kWh)
+              </label>
+              <input
+                type="number"
+                step="0.05"
+                min="0"
+                value={importTariffInr}
+                onChange={(e) => setImportTariffInr(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Export (₹/kWh)
+              </label>
+              <input
+                type="number"
+                step="0.05"
+                min="0"
+                value={exportTariffInr}
+                onChange={(e) => setExportTariffInr(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Fixed (₹/mo)
+              </label>
+              <input
+                type="number"
+                step="5"
+                min="0"
+                value={fixedMonthlyChargeInr}
+                onChange={(e) => setFixedMonthlyChargeInr(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Banked (kWh)
+              </label>
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                value={carriedForwardUnits}
+                onChange={(e) => setCarriedForwardUnits(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Install Cost (₹)
+              </label>
+              <input
+                type="number"
+                step="1000"
+                min="0"
+                value={installationCostInr}
+                onChange={(e) => setInstallationCostInr(e.target.value)}
+                className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2 pt-0.5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+              <div className="sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                  <label className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-zinc-300">
+                    <KeyRound className="h-3.5 w-3.5 text-emerald-600" />
+                    GEMINI_API_KEY
+                  </label>
+
+                  {hasGeminiKey && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                      <CheckCircle2 className="h-3 w-3" />
+                      Saved {maskedGeminiKey ? `(${maskedGeminiKey})` : ""}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={geminiApiKey}
+                  onChange={(e) => setGeminiApiKey(e.target.value)}
+                  placeholder={
+                    hasGeminiKey ? `Saved (${maskedGeminiKey})` : "AIzaSy..."
+                  }
+                  className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs font-mono"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={saveBusy}
+                className="liquid-press inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-medium px-4 py-2"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {saveBusy ? "Saving..." : "Save Configuration"}
+              </button>
+            </div>
+
+            {geminiSaveNotice && (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{geminiSaveNotice}</span>
+              </div>
+            )}
+          </div>
+        </section>
+      </form>
+
+      {/* 4. Install App (PWA) */}
+      <section className="rounded-2xl liquid-card p-3.5 sm:p-5 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-2 text-emerald-600 shrink-0">
+            <Smartphone className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-50 truncate">
+              Install App
+            </h2>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
+              {isStandalone
+                ? "Standalone mode active"
+                : isInstalled
+                ? "Added to Home Screen"
+                : "Add to Android / iOS Home Screen"}
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={openInstallModal}
+          className="liquid-press inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3.5 py-2 shrink-0"
+        >
+          <Download className="h-3.5 w-3.5" />
+          Install
+        </button>
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,214 @@
+import { TelemetryLog, TelemetryReading } from "@prisma/client";
+import { formatHourMinute12h, getIstParts } from "./time";
+import {
+  HourlySolarWeather,
+  interpolatePredictedPowerForMinute,
+  interpolateWeatherForMinute,
+} from "./weather-service";
+
+export interface MergedMinuteTelemetry {
+  minuteKey: string; // HH:mm
+  minuteOfDay: number;
+  actualPowerW: number;
+  gridVoltageV: number;
+  exportPowerW: number;
+  importPowerW: number;
+  source: "history" | "live";
+}
+
+function parseMinuteKey(minuteKey: string): number {
+  const [hStr, mStr] = minuteKey.split(":");
+  return Number(hStr) * 60 + Number(mStr);
+}
+
+/**
+ * Merges coarse 5-min Deye history (`TelemetryReading`) with high-resolution
+ * 1-minute snapshots (`TelemetryLog`) in chronological IST `HH:mm` order,
+ * preferring 1-minute `TelemetryLog` entries whenever present.
+ */
+export function mergeActualMinuteMap(
+  readings: Pick<
+    TelemetryReading,
+    "timestamp" | "powerW" | "gridVoltageV" | "exportPowerW" | "importPowerW"
+  >[],
+  logs: Pick<
+    TelemetryLog,
+    "minuteKey" | "generationPowerW" | "gridVoltageV" | "gridPowerW" | "purchasePowerW"
+  >[]
+): Map<string, MergedMinuteTelemetry> {
+  const map = new Map<string, MergedMinuteTelemetry>();
+
+  for (const r of readings) {
+    const p = getIstParts(r.timestamp);
+    const minuteKey = `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`;
+    map.set(minuteKey, {
+      minuteKey,
+      minuteOfDay: p.hour * 60 + p.minute,
+      actualPowerW: Math.round(r.powerW),
+      gridVoltageV: Number(r.gridVoltageV.toFixed(1)),
+      exportPowerW: Math.round(r.exportPowerW),
+      importPowerW: Math.round(r.importPowerW),
+      source: "history",
+    });
+  }
+
+  for (const log of logs) {
+    if (!/^\d{2}:\d{2}$/.test(log.minuteKey)) continue;
+    map.set(log.minuteKey, {
+      minuteKey: log.minuteKey,
+      minuteOfDay: parseMinuteKey(log.minuteKey),
+      actualPowerW: Math.round(log.generationPowerW),
+      gridVoltageV: Number(log.gridVoltageV.toFixed(1)),
+      exportPowerW: Math.round(log.gridPowerW),
+      importPowerW: Math.round(log.purchasePowerW),
+      source: "live",
+    });
+  }
+
+  return map;
+}
+
+/**
+ * Collects sorted minute-of-day timeline keys combining recorded telemetry minutes
+ * with forecast skeleton intervals, without injecting fake null breaks between close samples.
+ */
+function buildUnifiedTimelineMinutes(
+  actualMap: Map<string, MergedMinuteTelemetry>,
+  startMin: number,
+  endMin: number,
+  skeletonStepMin: number
+): number[] {
+  const recordedMins = Array.from(actualMap.values())
+    .map((v) => v.minuteOfDay)
+    .filter((m) => m >= startMin && m <= endMin)
+    .sort((a, b) => a - b);
+
+  const uniqueRecorded = Array.from(new Set(recordedMins));
+  const firstActual = uniqueRecorded[0] ?? Infinity;
+  const lastActual = uniqueRecorded[uniqueRecorded.length - 1] ?? -Infinity;
+
+  const timelineSet = new Set<number>(uniqueRecorded);
+
+  for (let m = startMin; m <= endMin; m += skeletonStepMin) {
+    if (timelineSet.has(m)) continue;
+
+    if (uniqueRecorded.length === 0 || m < firstActual || m > lastActual) {
+      timelineSet.add(m);
+      continue;
+    }
+
+    // Only keep an empty skeleton gap inside recorded hours when there is a real outage (>= 20 min)
+    let prev = firstActual;
+    let next = lastActual;
+    for (let i = 0; i < uniqueRecorded.length; i++) {
+      if (uniqueRecorded[i] < m) prev = uniqueRecorded[i];
+      if (uniqueRecorded[i] > m) {
+        next = uniqueRecorded[i];
+        break;
+      }
+    }
+    if (next - prev >= 20 && m - prev >= 10 && next - m >= 10) {
+      timelineSet.add(m);
+    }
+  }
+
+  return Array.from(timelineSet).sort((a, b) => a - b);
+}
+
+export function buildCombinedIntradaySeries(params: {
+  readings: Pick<
+    TelemetryReading,
+    "timestamp" | "powerW" | "gridVoltageV" | "exportPowerW" | "importPowerW"
+  >[];
+  logs: Pick<
+    TelemetryLog,
+    "minuteKey" | "generationPowerW" | "gridVoltageV" | "gridPowerW" | "purchasePowerW"
+  >[];
+  hourlyForSelected: HourlySolarWeather[];
+  synthesizeFallbackW: (hour24: number, minute: number) => number;
+  voltageThresholdV: number;
+}) {
+  const actualMap = mergeActualMinuteMap(params.readings, params.logs);
+  const timeline = buildUnifiedTimelineMinutes(actualMap, 360, 1140, 15);
+
+  return timeline.map((m) => {
+    const h = Math.floor(m / 60);
+    const min = m % 60;
+    const key = `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+    const rec = actualMap.get(key);
+    const predW =
+      params.hourlyForSelected.length > 0
+        ? interpolatePredictedPowerForMinute(params.hourlyForSelected, h, min)
+        : params.synthesizeFallbackW(h, min);
+
+    return {
+      timeKey: key,
+      timeLabel: formatHourMinute12h(h, min),
+      actualPowerW: rec ? rec.actualPowerW : null,
+      predictedPowerW: predW,
+      gridVoltageV: rec ? rec.gridVoltageV : null,
+      voltageThresholdV: params.voltageThresholdV,
+    };
+  });
+}
+
+export interface WeatherCurvePoint {
+  timeKey: string;
+  hour: number;
+  timeLabel12h: string;
+  tempC: number;
+  cloudCoverPct: number;
+  irradianceWm2: number;
+  predictedPowerW: number;
+  actualPowerW: number | null;
+}
+
+export function buildWeatherMergedCurve(params: {
+  readings: Pick<
+    TelemetryReading,
+    "timestamp" | "powerW" | "gridVoltageV" | "exportPowerW" | "importPowerW"
+  >[];
+  logs: Pick<
+    TelemetryLog,
+    "minuteKey" | "generationPowerW" | "gridVoltageV" | "gridPowerW" | "purchasePowerW"
+  >[];
+  selectedHourly: HourlySolarWeather[];
+  isFuture: boolean;
+}): WeatherCurvePoint[] {
+  const dayHours = params.selectedHourly.filter((h) => h.hour >= 5 && h.hour <= 20);
+
+  if (params.isFuture || (params.readings.length === 0 && params.logs.length === 0)) {
+    return dayHours.map((h) => ({
+      timeKey: `${String(h.hour).padStart(2, "0")}:00`,
+      hour: h.hour,
+      timeLabel12h: h.timeLabel12h,
+      tempC: h.tempC,
+      cloudCoverPct: h.cloudCoverPct,
+      irradianceWm2: h.irradianceWm2,
+      predictedPowerW: h.predictedPowerW,
+      actualPowerW: null,
+    }));
+  }
+
+  const actualMap = mergeActualMinuteMap(params.readings, params.logs);
+  const timeline = buildUnifiedTimelineMinutes(actualMap, 300, 1200, 60);
+
+  return timeline.map((m) => {
+    const h = Math.floor(m / 60);
+    const min = m % 60;
+    const key = `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+    const rec = actualMap.get(key);
+    const w = interpolateWeatherForMinute(dayHours, h, min);
+
+    return {
+      timeKey: key,
+      hour: h,
+      timeLabel12h: formatHourMinute12h(h, min),
+      tempC: w.tempC,
+      cloudCoverPct: w.cloudCoverPct,
+      irradianceWm2: w.irradianceWm2,
+      predictedPowerW: w.predictedPowerW,
+      actualPowerW: rec ? rec.actualPowerW : null,
+    };
+  });
+}

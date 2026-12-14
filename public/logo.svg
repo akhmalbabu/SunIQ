@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <!-- 3D Liquid Glass Squircle Clip -->
+    <clipPath id="suniq-squircle-clip">
+      <rect x="24" y="24" width="464" height="464" rx="116" />
+    </clipPath>
+
+    <!-- Frosted Deep Obsidian Glass Fill -->
+    <linearGradient id="suniq-glass-bg" x1="48" y1="24" x2="464" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#13213D" stop-opacity="0.95" />
+      <stop offset="50%" stop-color="#091224" stop-opacity="0.98" />
+      <stop offset="100%" stop-color="#050911" stop-opacity="0.99" />
+    </linearGradient>
+
+    <!-- Top Glass Specular Sheen -->
+    <linearGradient id="suniq-glass-sheen" x1="256" y1="24" x2="256" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28" />
+      <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+
+    <!-- Iridescent 3D Rim Stroke (Solar Amber -> Specular White -> Emerald Cyan) -->
+    <linearGradient id="suniq-rim-grad" x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.92" />
+      <stop offset="30%" stop-color="#FFFFFF" stop-opacity="0.75" />
+      <stop offset="68%" stop-color="#10B981" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.95" />
+    </linearGradient>
+
+    <!-- Solar Core Warm Radial Glow -->
+    <radialGradient id="suniq-solar-core" cx="256" cy="236" r="136" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEF9C3" stop-opacity="1" />
+      <stop offset="26%" stop-color="#FBBF24" stop-opacity="0.96" />
+      <stop offset="56%" stop-color="#F97316" stop-opacity="0.64" />
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Sunburst Upper Rim Arc -->
+    <linearGradient id="suniq-sunburst-arc" x1="125" y1="120" x2="365" y2="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0.95" />
+      <stop offset="50%" stop-color="#F97316" stop-opacity="0.75" />
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0" />
+    </linearGradient>
+
+    <!-- Brushed Metallic / Glass 'Q' Ring Gradient -->
+    <linearGradient id="suniq-q-metal" x1="128" y1="112" x2="386" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="30%" stop-color="#E2E8F0" />
+      <stop offset="68%" stop-color="#94A3B8" />
+      <stop offset="100%" stop-color="#64748B" />
+    </linearGradient>
+
+    <!-- Q Ring Inner Bevel Accent -->
+    <linearGradient id="suniq-q-bevel" x1="144" y1="124" x2="368" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="50%" stop-color="#E2E8F0" stop-opacity="0.2" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.5" />
+    </linearGradient>
+
+    <!-- Q Tail Sculpted Metallic Gradient -->
+    <linearGradient id="suniq-q-tail" x1="258" y1="268" x2="388" y2="396" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC" />
+      <stop offset="45%" stop-color="#CBD5E1" />
+      <stop offset="100%" stop-color="#475569" />
+    </linearGradient>
+
+    <!-- Luminous Emerald-Cyan Energy Pulse -->
+    <linearGradient id="suniq-wave-grad" x1="48" y1="252" x2="464" y2="252" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.15" />
+      <stop offset="22%" stop-color="#10B981" stop-opacity="0.98" />
+      <stop offset="52%" stop-color="#34D399" stop-opacity="1" />
+      <stop offset="78%" stop-color="#06B6D4" stop-opacity="1" />
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.2" />
+    </linearGradient>
+
+    <!-- Soft Glow Filters -->
+    <filter id="suniq-blur-lg" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="14" />
+    </filter>
+    <filter id="suniq-wave-glow" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="6.5" result="glow" />
+      <feMerge>
+        <feMergeNode in="glow" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer Canvas Completely Transparent -->
+  <g clip-path="url(#suniq-squircle-clip)">
+    <rect x="24" y="24" width="464" height="464" rx="116" fill="url(#suniq-glass-bg)" />
+
+    <!-- Ambient Solar & Cyan Glass Refraction -->
+    <circle cx="140" cy="140" r="170" fill="#F97316" fill-opacity="0.2" filter="url(#suniq-blur-lg)" />
+    <circle cx="382" cy="364" r="178" fill="#06B6D4" fill-opacity="0.22" filter="url(#suniq-blur-lg)" />
+
+    <!-- Glowing Solar Core -->
+    <circle cx="256" cy="236" r="136" fill="url(#suniq-solar-core)" />
+    <circle cx="256" cy="236" r="54" fill="#FEF08A" fill-opacity="0.6" filter="url(#suniq-blur-lg)" />
+
+    <!-- Top Dome Glass Reflection Highlight -->
+    <path
+      d="M 24 140 C 24 72 72 24 140 24 L 372 24 C 440 24 488 72 488 140 L 488 192 C 412 162 334 148 256 148 C 178 148 100 162 24 192 Z"
+      fill="url(#suniq-glass-sheen)"
+    />
+
+    <!-- Sunburst Upper Halo Arc -->
+    <path
+      d="M 116 226 A 142 142 0 0 1 384 176"
+      stroke="url(#suniq-sunburst-arc)"
+      stroke-width="8"
+      stroke-linecap="round"
+      opacity="0.9"
+    />
+
+    <!-- Brushed Metallic / Glass 'Q' Ring -->
+    <path
+      fill-rule="evenodd"
+      clip-rule="evenodd"
+      d="M 256 108 C 179.78 108 118 169.78 118 246 C 118 322.22 179.78 384 256 384 C 332.22 384 394 322.22 394 246 C 394 169.78 332.22 108 256 108 Z M 256 172 C 296.87 172 330 205.13 330 246 C 330 286.87 296.87 320 256 320 C 215.13 320 182 286.87 182 246 C 182 205.13 215.13 172 256 172 Z"
+      fill="url(#suniq-q-metal)"
+    />
+
+    <!-- Crisp Specular Rim on 'Q' Ring -->
+    <circle
+      cx="256"
+      cy="246"
+      r="137"
+      stroke="url(#suniq-q-bevel)"
+      stroke-width="2"
+    />
+
+    <!-- Luminous Emerald-Cyan Live Energy Wave Across Center -->
+    <path
+      d="M 48 256 C 118 256 146 284 188 258 C 224 236 242 204 268 210 C 296 216 312 274 356 264 C 396 255 424 244 464 248"
+      stroke="url(#suniq-wave-grad)"
+      stroke-width="16"
+      stroke-linecap="round"
+      filter="url(#suniq-wave-glow)"
+    />
+    <path
+      d="M 58 256 C 122 256 148 281 188 258 C 224 236 242 206 268 212 C 296 218 312 271 356 262 C 394 254 422 246 454 248"
+      stroke="#ECFEFF"
+      stroke-opacity="0.95"
+      stroke-width="5"
+      stroke-linecap="round"
+    />
+
+    <!-- Sculpted 3D Diagonal 'Q' Tail -->
+    <path
+      d="M 262 274 C 276 260 298 260 312 274 L 392 354 C 400 362 400 374 392 382 L 376 398 C 368 406 356 406 348 398 L 262 312 C 254 304 254 282 262 274 Z"
+      fill="url(#suniq-q-tail)"
+    />
+    <path
+      d="M 272 272 C 282 266 296 268 306 278 L 386 358"
+      stroke="#FFFFFF"
+      stroke-opacity="0.72"
+      stroke-width="2.5"
+      stroke-linecap="round"
+    />
+  </g>
+
+  <!-- Outer Liquid Glass Specular Border -->
+  <rect
+    x="25.5"
+    y="25.5"
+    width="461"
+    height="461"
+    rx="114.5"
+    stroke="url(#suniq-rim-grad)"
+    stroke-width="3.5"
+  />
+  <!-- Strictly In-Bounds Top Specular Rim Highlight -->
+  <path
+    d="M 148 27.5 H 364"
+    stroke="#FFFFFF"
+    stroke-opacity="0.68"
+    stroke-width="2"
+    stroke-linecap="round"
+  />
+</svg>
