@@ -65,6 +65,8 @@ interface DashboardSnapshot {
     plantName: string;
     capacityKw: number;
     deyeConnected: boolean;
+    latitude?: number;
+    longitude?: number;
     efficiencyCalFactor: number;
     voltageWarning: number;
     voltageThreshold: number;
@@ -75,6 +77,13 @@ interface DashboardSnapshot {
     plantStartDate: string | null;
     lifetimeTotalKwh: number;
     lastSyncedLabel: string;
+  };
+  weather?: {
+    location?: {
+      latitude?: number;
+      longitude?: number;
+    };
+    todayAvgCloudCoverPct?: number;
   };
   overview: {
     row1: {
@@ -390,7 +399,7 @@ export default function OverviewClient() {
         </button>
       </div>
 
-      {/* 1. Animated Live Power Flow */}
+      {/* 1. 3D Solar Energy Circulation & Dynamic Sun-Path Visualizer */}
       <PowerFlowCard
         externalCtInstalled={Boolean(
           effectivePowerFlow.externalCtInstalled ??
@@ -405,6 +414,18 @@ export default function OverviewClient() {
         importPowerW={effectivePowerFlow.importPowerW}
         lastUpdated12h={effectivePowerFlow.lastUpdated12h}
         deyeConnected={config.deyeConnected}
+        latitude={config.latitude ?? data.weather?.location?.latitude}
+        longitude={config.longitude ?? data.weather?.location?.longitude}
+        capacityKw={config.capacityKw}
+        dayEnergyKwh={row1.dayEnergyKwh}
+        gridVoltageV={row2.gridVoltageV}
+        voltageWarningV={config.voltageWarning}
+        voltageThresholdV={config.voltageThreshold}
+        inverterTempC={technicalDetails.inverterTempC}
+        gridFrequencyHz={technicalDetails.gridFrequencyHz}
+        cloudCoverPct={
+          data.weather?.todayAvgCloudCoverPct ?? row1.todayAvgCloudCoverPct
+        }
       />
 
       {/* Previous / Next Day Switcher */}
