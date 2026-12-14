@@ -1,16 +1,18 @@
 <div align="center">
 
 # ☀️ SunIQ
-### Smart Solar Monitoring, Grid Protection & AI Diagnostics
+### AI-Powered Solar Digital Twin, Live Weather Prediction Engine & KSEB Net-Metering Intelligence
 
-[![Live App](https://img.shields.io/badge/Live_Demo-suniq.vercel.app-10B981?style=for-the-badge&logo=vercel&logoColor=white)](https://suniq.vercel.app)
-[![Next.js](https://img.shields.io/badge/Next.js-16.5.1-000000?style=for-the-badge&logo=next.js&logoColor=white)](https://nextjs.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Prisma](https://img.shields.io/badge/Prisma-ORM-2D3748?style=for-the-badge&logo=prisma&logoColor=white)](https://www.prisma.io/)
-[![PostgreSQL](https://img.shields.io/badge/Neon-PostgreSQL-00E599?style=for-the-badge&logo=postgresql&logoColor=black)](https://neon.tech/)
-[![PWA Ready](https://img.shields.io/badge/Mobile-PWA_Ready-6366F1?style=for-the-badge&logo=pwa&logoColor=white)](https://suniq.vercel.app)
+[![Next.js](https://img.shields.io/badge/Next.js-App_Router-black?style=for-the-badge&logo=next.js)](https://nextjs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Strict-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Three.js](https://img.shields.io/badge/Three.js-3D_Digital_Twin-000000?style=for-the-badge&logo=three.js&logoColor=white)](https://threejs.org/)
+[![Prisma](https://img.shields.io/badge/Prisma-PostgreSQL-2D3748?style=for-the-badge&logo=prisma&logoColor=white)](https://www.prisma.io/)
+[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-Liquid_Glass_UI-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white)](https://tailwindcss.com/)
+[![Vercel](https://img.shields.io/badge/Vercel-Live_Deployment-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://suniq.vercel.app)
 
-**SunIQ** is a cloud-hosted, mobile-first Progressive Web App (PWA) engineered for real-time on-grid solar telemetry, single-phase grid over-voltage protection (`264V+`), automated **KSEB net-metering billing**, weather-correlated generation forecasting, and autonomous **Gemini AI** diagnostics.
+**Real-time telemetry, 3D solar energy circulation, live weather-adjusted generation forecasting, and KSEB net-metering analytics engineered for a 5.0 kWp Deye On-Grid Solar System in Kerala.**
+
+[Architecture & Flow](#-system-architecture--data-flow) • [Core Innovations](#-core-features--innovations) • [Calculation Engine](#-prediction--calculation-pipeline) • [Project Structure](#-project-structure) • [Setup & Deployment](#-installation--local-setup)
 
 </div>
 
@@ -18,178 +20,182 @@
 
 ## 🏗️ System Architecture & Data Flow
 
-SunIQ bridges inverter telemetry from **Deye Cloud OpenAPI** with **Neon Serverless PostgreSQL**, **Weather APIs**, and **Google Gemini AI** to deliver instant sub-second insights across desktop and mobile devices.
+SunIQ eliminates hardcoded daylight hours, static bell curves, and guessed household base loads. Every widget is driven by live telemetry from **Deye Cloud**, **Weather API**, and **PostgreSQL**:
 
 ```mermaid
-flowchart TB
-    subgraph Hardware["⚡ On-Grid Solar Plant"]
-        INV["Deye On-Grid Inverter<br/>(Single-Phase L1)"]
-        GRID["KSEB Bi-Directional<br/>Net Meter"]
-        INV <--> GRID
+flowchart TD
+    subgraph External["🌐 Live Data Sources"]
+        DEYE["⚡ Deye Cloud Inverter API\n(PV DC W, AC Out W, Grid L1 V, GPS)"]
+        WEATHER["🌦️ Live Weather API\n(Sunrise/Sunset, Cloud %, Irradiance, Rain mm, CAPE)"]
+        DB[("🗄️ Neon PostgreSQL + Prisma\n(Account Sync, 3D Roof Layout, Grid Logs)")]
     end
 
-    subgraph External["☁️ External Cloud APIs"]
-        DEYE["Deye Cloud OpenAPI v1.0<br/>(Live & Historical Telemetry)"]
-        WTHR["Weather Forecast API<br/>(Irradiance & Cloud Cover)"]
-        AI["Google Gemini AI<br/>(Hourly Diagnostics & Chat)"]
+    subgraph Engine["🧠 SunIQ Unified Intelligence Engine"]
+        ASTRO["🧭 Astronomical & GPS Engine\n(Unclamped Sunrise–Sunset Bounds, Sun Azimuth & Elevation)"]
+        SOLAR_CALC["📈 Weather-Driven Solar Forecaster\n(Cloud & Thermal Derating, Dynamic Peak Window)"]
+        REAL_MATH["🔌 No-CT Pure Real-Data Math\n(DC→AC Efficiency, KSEB Calibration, >253V Surge Guard)"]
     end
 
-    subgraph Core["🚀 SunIQ Engine (Next.js 16 on Vercel)"]
-        SYNC["Telemetry & Sync Engine<br/>(Non-Blocking Background Sync)"]
-        VOLT["Grid Guard Engine<br/>(264V Over-Voltage Detector)"]
-        BILL["KSEB Billing Engine<br/>(3rd-of-Month Cycle Calculator)"]
-        CRON["Autonomous AI Reporter<br/>(/api/cron/hourly-ai)"]
+    subgraph UI["🖥️ Apple Liquid Glass Dashboard & Modules"]
+        THREE["🏠 4-Corner 3D Energy Visualizer\n(Single Sun-Path, Single-Roof Columns, Shadow Profiler)"]
+        ADVISOR["🧺 Smart Appliance Window Advisor\n(Pump, Washing Machine, Iron, EV Surplus Windows)"]
+        CLEAN["🌧️ Panel Cleaning & Rain Auto-Reset\n(Dry-Day Counter, >3mm Rain Auto-Reset)"]
+        GRID["⚠️ KSEB Grid Loss & 24h Voltage Heatmap\n(Outage/Trip kWh & ₹ Loss + Lightning Alert)"]
+        AI_PDF["🤖 Daylight AI Diagnostics & Monthly PDF\n(Sunrise–Sunset Cron + One-Click PDF Report)"]
     end
 
-    subgraph Storage["🗄️ Cloud Database"]
-        DB[("Neon PostgreSQL<br/>(Prisma ORM)")]
-    end
+    DEYE --> ASTRO
+    DEYE --> REAL_MATH
+    WEATHER --> ASTRO
+    WEATHER --> SOLAR_CALC
+    WEATHER --> CLEAN
+    WEATHER --> GRID
+    DB <--> THREE
+    DB <--> GRID
 
-    subgraph Client["📱 Apple Liquid Glass PWA UI"]
-        UI["5 Interactive Views:<br/>Home • Weather • Grid • Bill • Settings"]
-    end
-
-    INV --> DEYE
-    DEYE --> SYNC
-    WTHR --> SYNC
-    SYNC --> VOLT
-    SYNC --> BILL
-    SYNC <--> DB
-    VOLT --> DB
-    BILL --> DB
-    DB <--> CRON
-    CRON <--> AI
-    DB <--> UI
+    ASTRO --> THREE
+    ASTRO --> SOLAR_CALC
+    ASTRO --> AI_PDF
+    SOLAR_CALC --> ADVISOR
+    SOLAR_CALC --> AI_PDF
+    REAL_MATH --> THREE
+    REAL_MATH --> GRID
+    REAL_MATH --> AI_PDF
 ```
 
 ---
 
-## 📱 Application Views (5-Tab Interface)
+## ✨ Core Features & Innovations
 
-SunIQ is designed with an **Apple Liquid Glass 3D UI** organized into five specialized views accessible via the bottom navigation bar:
-
-| View | Primary Function | Key Metrics & Visuals |
+| Module | Key Capabilities | Live Inputs Used |
 | :--- | :--- | :--- |
-| **🏠 Home** | Real-Time Solar Command Center | Live PV Generation (`W`), Grid Export/Import (`W`), Home Load (`W`), Today's Yield (`kWh`), Intraday Recharts Power Curve, and AI Health Summary. |
-| **🌤️ Weather** | Solar Irradiance & Peak Forecast | Live local temperature, cloud cover percentage, UV/irradiance conditions, and expected daily peak solar generation window. |
-| **⚡ Grid** | Single-Phase Voltage & Surge Guard | Real-time L1 Grid Voltage (`V`), DC String Voltage/Current (`V`/`A`), `264V+` High-Voltage Spike Counter, and Inverter Trip Alert Logs. |
-| **🧾 Bill** | KSEB Net-Metering & ROI Tracker | Automated 30-day cycle tracking (resets on the **3rd of every month**), Import vs. Export units (`kWh`), Banked/Carried-Forward units, Net Payable/Credit (`₹`), and System Payback ROI. |
-| **⚙️ Settings** | Plant, API & Threshold Manager | Configure Deye Cloud API credentials, Station ID, Plant Capacity (`kWp`), Over-Voltage Alert Threshold (`264V`), KSEB Tariff Rates, and Historical Data Sync. |
+| **🏠 4-Corner 3D Energy Circulation** | Transparent `Three.js` WebGL canvas blended natively into the dark UI with full top sun-glow headroom, animated energy tubes (**Yellow** Sunbeams → **Blue** DC → **Green** KSEB Export), and an `ErrorBoundary` 2D fallback. | Deye PV DC `W`, AC Out `W`, Grid `V` |
+| **📐 Cross-Device Single-Roof Configurator** | Syncs via user database account across desktop & mobile. Configure `Columns` (`1–10`) and per-column `Rows` (`1–10`, e.g., `5 + 4 = 9 Panels`) on a single roof slope. | Prisma User Settings (`panelLayoutConfig`) |
+| **☀️ Single Dynamic Sun-Path** | Auto-reads Deye GPS (`Lat/Lng`), detects Kerala seasons (`Winter`, `Summer`, `SW Monsoon`, `NE Monsoon`), and renders **one** golden trajectory bounded by today's exact Sunrise & Sunset. | Deye GPS + Date + Solar Geometry |
+| **📈 Weather-Driven Solar Curve & Peak Time** | Replaces static `5 AM–8 PM` curves with live hourly weather-adjusted `kW` predictions (`0 kW` outside Sunrise–Sunset) and dynamically shifts **Peak Time** when clouds roll in. | Hourly `cloud_cover %`, `radiation`, `temp` |
+| **🧺 Smart Appliance Window Advisor** | Standalone dashboard card identifying surplus solar windows (`>= 1.5 kW`) to run **Water Pump**, **Washing Machine**, **Iron Box**, and **EV Charger** on 100% solar power. | Live Hourly Solar Surplus Curve |
+| **🌧️ Smart Panel Cleaning & Rain Alert** | Counts consecutive dry days since the last rainfall `> 3.0 mm` (auto-resets on rain or **"Mark Cleaned Today"**) and alerts when dust loss exceeds expected clear-sky output. | Daily Precipitation (`mm`) + Clear-Sky `kW` |
+| **🌒 3D Shadow Profiler & Panel Health** | Detects recurring directional shading by comparing actual `kW` across `Sun Azimuth/Elevation` buckets, highlights shaded roof edges in 3D, and tracks **Panel Health (%)**. | Deye `kW` vs. Clear-Sky Azimuth Model |
+| **⚠️ KSEB Grid Loss & 24h Voltage Heatmap** | Logs daytime KSEB power cuts (`0V`) and high-voltage inverter trips (`> 253V / 264V`), calculates lost `kWh` & `₹`, renders a 24h color-coded voltage heatmap, and warns of nearby thunderstorms. | Grid L1 `V`, Inverter Status, Weather `CAPE` |
+| **🤖 Daylight AI & Monthly PDF Report** | Runs AI diagnostics strictly during active `[Sunrise, Sunset)` hours using live weather context, paired with KSEB billing, ROI tracking, and **One-Click Monthly PDF Reports**. | Deye Telemetry + Hourly Weather + Billing |
 
 ---
 
-## ⚙️ How It Works (Core Engines)
+## 🧮 Prediction & Calculation Pipeline
 
-### 1. Real-Time Telemetry & Non-Blocking Sync
-- Fetches live inverter metrics (`generationPowerW`, `gridPowerW`, `purchasePowerW`, `consumptionPowerW`, `todayKwh`, `totalKwh`) via **Deye Cloud OpenAPI v1.0**.
-- Uses **non-blocking background synchronization** paired with client-side caching so switching between tabs renders stored PostgreSQL telemetry immediately without waiting on external API latency.
-
-### 2. High-Voltage Grid Protection (`264V` Guard)
-- Single-phase grid voltage surges above **264V** cause on-grid inverters to trip and lose peak daytime generation.
-- Every telemetry cycle evaluates L1 grid voltage against the configured threshold, logging `VoltageEvent` spikes and `InverterAlert` anomalies so voltage instability patterns can be diagnosed with KSEB.
-
-### 3. KSEB Net-Metering Billing Engine
-- Automatically tracks bi-directional energy flow across a **30-day billing cycle resetting on the 3rd of each month**.
-- Computes net import/export units, accounts for carried-forward banked units, applies fixed and per-unit tariff rates (`₹`), and estimates cumulative return on investment against total installation cost.
-
-### 4. Autonomous Hourly AI Diagnostics
-- Scheduled hourly diagnostics (`6:00 AM – 7:00 PM` via `/api/cron/hourly-ai`) analyze generation efficiency, weather conditions, and grid voltage stability using **Google Gemini AI**.
-- Includes an interactive AI assistant for natural-language queries about daily performance, shading/weather drops, and billing projections.
+How SunIQ processes raw sensor and weather data every cycle:
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant User as 📱 Mobile / Desktop PWA
-    participant App as ⚡ Next.js API Routes
-    participant DB as 🗄️ Neon PostgreSQL
-    participant Deye as ☀️ Deye Cloud API
-    participant Gemini as 🤖 Gemini AI
+    participant Deye as Deye Cloud API
+    participant Weather as Live Weather API
+    participant Engine as SunIQ Math Engine
+    participant Dash as 3D & Analytics UI
 
-    User->>App: Open SunIQ (Home / Grid / Bill)
-    App->>DB: Parallel Query (Promise.all)
-    DB-->>App: Latest Telemetry, Voltage Events & KSEB Cycle
-    App-->>User: Instant UI Render (<200ms)
-    App-)Deye: Async Background Live Sync
-    Deye-->>App: Fresh Inverter Readings
-    App->>DB: Store Telemetry & Check 264V Threshold
-    Note over App,Gemini: Hourly Daytime Diagnostic Cycle (6 AM – 7 PM)
-    App->>Gemini: Analyze Generation + Weather + Grid Voltage
-    Gemini-->>App: Actionable Solar Health Report
-    App->>DB: Save HourlyAiReport
+    Deye->>Engine: Synced GPS (Lat/Lng), PV DC (W), AC Out (W), L1 Voltage (V)
+    Weather->>Engine: Exact Sunrise/Sunset, Hourly Cloud %, Radiation, Temp, Rain (mm)
+    Engine->>Engine: Compute Unclamped Bounds: startHour = floor(sunrise), endHour = ceil(sunset)
+    Engine->>Engine: Apply Cloud & Thermal Derating (-0.4%/°C > 25°C) for 5.0 kWp Array
+    Engine->>Engine: Identify True Weather-Adjusted Peak Window & Appliance Surplus Slots
+    Engine->>Engine: Check Grid Trips (>253V or 0V Daytime) & Dry-Day Rain Counter (>3.0mm)
+    Engine->>Dash: Update 3D Sun-Path, 4-Corner HUD, Solar Curve, Heatmaps & AI Context
+```
+
+### Key Formulas Implemented
+- **Daylight Bounds (Zero Hardcoded Clamps):**
+  $$\text{startHour} = \lfloor \text{Sunrise}_{\text{local}} \rfloor, \quad \text{endHour} = \lceil \text{Sunset}_{\text{local}} \rceil$$
+- **No-CT Pure Inverter Efficiency:**
+  $$\eta_{\text{inv}} (\%) = \left( \frac{P_{\text{AC, out}}}{P_{\text{DC, in}}} \right) \times 100 \quad (\text{when } P_{\text{DC, in}} > 0)$$
+- **KSEB Outage / Over-Voltage Trip Loss:**
+  $$\text{Lost kWh} = P_{\text{expected, weather}}(t) \times \Delta t_{\text{outage}}, \quad \text{Lost ₹} = \text{Lost kWh} \times \text{Tariff}_{\text{KSEB}}$$
+
+---
+
+## 📂 Project Structure
+
+```text
+SunIQ/
+├── app/
+│   ├── api/
+│   │   ├── cron/hourly-ai/       # Unclamped Sunrise–Sunset AI diagnostic endpoint
+│   │   ├── deye/                 # Deye Cloud inverter & station GPS telemetry routes
+│   │   ├── weather/              # Live hourly forecast, sunrise/sunset & storm ingestion
+│   │   └── settings/             # Cross-device database persistence for 3D roof layout
+│   ├── dashboard/                # Main view: 4-Corner 3D Hero, Appliance Advisor, Charts
+│   ├── weather/                  # Live Weather-Driven Hourly Solar Curve & Peak Predictor
+│   ├── grid/                     # KSEB Voltage Guard, 24h Heatmap & Outage Loss Tracker
+│   └── billing/                  # KSEB 60-day Net-Metering, ROI Tracker & Monthly PDF
+├── components/
+│   ├── 3d/                       # Three.js isometric house, single-roof panels & shadow overlay
+│   └── ui/                       # Apple Liquid Glass cards, ErrorBoundary & PDF generator
+├── lib/
+│   ├── solar-math.ts             # Astronomical Sun Azimuth/Elevation & Sunrise/Sunset engine
+│   └── weather-prediction.ts     # Cloud/temperature derating & surplus window analyzer
+├── prisma/
+│   └── schema.prisma             # PostgreSQL models for telemetry, logs & synced layouts
+└── vercel.json                   # Hobby-compatible daily cron schedule ("30 0 * * *")
 ```
 
 ---
 
-## 🛠️ Tech Stack
+## 🚀 Installation & Local Setup
 
-| Layer | Technology | Purpose |
-| :--- | :--- | :--- |
-| **Framework** | Next.js 16.5.1 (App Router) | Full-stack React framework & Serverless API routes |
-| **Language** | TypeScript | End-to-end type safety across API & UI |
-| **Styling & UI** | Tailwind CSS + Lucide Icons | Apple Liquid Glass responsive design & PWA shell |
-| **Data Visualization** | Recharts | Intraday power curves, voltage timelines & energy comparisons |
-| **ORM & Database** | Prisma ORM + Neon PostgreSQL | Serverless cloud database with schema migrations |
-| **Inverter API** | Deye Cloud OpenAPI v1.0 | Live & historical inverter telemetry synchronization |
-| **AI Engine** | Google Gemini API | Autonomous hourly diagnostics & interactive solar assistant |
-| **Deployment** | Vercel + GitHub | Continuous deployment with global edge/regional routing |
-
----
-
-## 🔐 Environment Variables
-
-Create a `.env` file in the root directory for local development, or add these keys under **Vercel → Project Settings → Environment Variables**:
-
-| Variable | Required | Description |
-| :--- | :---: | :--- |
-| `DATABASE_URL` | **Yes** | Neon PostgreSQL connection string (`postgresql://...`) |
-| `DEYE_BASE_URL` | Optional | Deye API endpoint (`https://india-developer.deyecloud.com/v1.0`) |
-| `DEYE_APP_ID` | Optional | Deye Developer App ID (can also be set in-app via Settings) |
-| `DEYE_APP_SECRET` | Optional | Deye Developer App Secret (can also be set in-app via Settings) |
-| `GEMINI_API_KEY` | Optional | Google AI Studio API key for AI reports & chat |
-| `AUTH_SECRET` | Optional | Secret key for user session & authentication encryption |
-
----
-
-## 🚀 Getting Started
-
-### 1. Local Development
-
+### 1. Clone & Install Dependencies
 ```bash
-# Clone the repository
-git clone [https://github.com/akhmalbabu/SunIQ.git](https://github.com/akhmalbabu/SunIQ.git)
+git clone https://github.com/akhmalbabu/SunIQ.git
 cd SunIQ
-
-# Install dependencies
 npm install
+```
 
-# Configure environment variables
-cp .env.example .env
-# Add your DATABASE_URL in .env
+### 2. Configure Environment Variables
+Create a `.env` file in the root directory:
+```env
+# Database (Neon PostgreSQL)
+DATABASE_URL="postgresql://user:password@host/suniq?sslmode=require"
 
-# Generate Prisma client & push database schema
+# Authentication
+NEXTAUTH_SECRET="your-nextauth-secret"
+NEXTAUTH_URL="http://localhost:3000"
+
+# Deye Cloud API Credentials
+DEYE_APP_ID="your-deye-app-id"
+DEYE_APP_SECRET="your-deye-app-secret"
+DEYE_USERNAME="your-deye-email"
+DEYE_PASSWORD="your-deye-password"
+DEYE_STATION_ID="your-station-id"
+
+# AI Diagnostics & Cron Protection
+OPENAI_API_KEY="your-openai-api-key"
+CRON_SECRET="your-random-cron-secret"
+```
+
+### 3. Initialize Database & Start Development Server
+```bash
 npx prisma generate
 npx prisma db push
-
-# Start development server
 npm run dev
 ```
+Open **[http://localhost:3000](http://localhost:3000)** in your browser.
 
-Open `http://localhost:3000` in your browser.
+---
 
-### 2. Cloud Deployment (Vercel + Neon)
+## ☁️ Vercel Deployment & Cron Workflow
 
-1. Create a PostgreSQL database on **Neon.tech** (`AWS Asia Pacific - Singapore`) and copy the connection string.
-2. Import the **SunIQ** GitHub repository into **Vercel**.
-3. Add `DATABASE_URL` (and optional API keys) in Vercel **Environment Variables**.
-4. Set Vercel **Function Region** to **Singapore (`sin1`)** for lowest latency with Neon DB.
-5. Deploy and open your live URL (`https://suniq.vercel.app`), then configure your Deye credentials and KSEB tariff rates inside **Settings**.
+```mermaid
+flowchart LR
+    PUSH["GitHub Push (main)"] --> VERCEL["Vercel Build & Deploy\n(suniq.vercel.app)"]
+    VERCEL --> CRON["vercel.json Daily Trigger\n(30 0 * * * • Hobby Plan Safe)"]
+    VERCEL --> CATCHUP["Dashboard Client Auto-Catchup\n(Triggers current hour AI if missing during daylight)"]
+    CRON --> API["/api/cron/hourly-ai\n(Runs strictly between Sunrise & Sunset)"]
+    CATCHUP --> API
+```
 
-### 3. Install as a Mobile App (PWA)
-- **Android (Chrome):** Open `https://suniq.vercel.app` → Tap **Menu (`⋮`) → Install App / Add to Home Screen**.
-- **iOS (Safari):** Open `https://suniq.vercel.app` → Tap **Share (`↑`) → Add to Home Screen**.
+- **Vercel Hobby Plan Compatibility:** `vercel.json` uses a single daily cron schedule (`"30 0 * * *"`) so deployments succeed without Pro-plan cron restrictions.
+- **Zero-Delay Daylight AI:** Opening the dashboard during active `[startHour, endHour)` daylight hours automatically triggers `/api/cron/hourly-ai` if the current hour's report hasn't been generated yet.
 
 ---
 
 <div align="center">
-  <sub>Built for intelligent residential solar monitoring and KSEB net-metering optimization.</sub>
+  <sub>Built with ❤️ for Clean Solar Energy & Smart Grid Intelligence in Kerala</sub>
 </div>
