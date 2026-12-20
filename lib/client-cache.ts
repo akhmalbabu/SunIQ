@@ -62,11 +62,14 @@ export function clearAllClientCache(): void {
 export async function fetchWithClientCache<T>(
   userId: string | null | undefined,
   key: string,
-  fetcher: () => Promise<T>
+  fetcher: () => Promise<T>,
+  options?: { force?: boolean }
 ): Promise<T> {
   const fullKey = scopedKey(userId, key);
-  const existing = inFlightStore.get(fullKey) as Promise<T> | undefined;
-  if (existing) return existing;
+  if (!options?.force) {
+    const existing = inFlightStore.get(fullKey) as Promise<T> | undefined;
+    if (existing) return existing;
+  }
 
   const promise = fetcher()
     .then((result) => {
@@ -74,7 +77,9 @@ export async function fetchWithClientCache<T>(
       return result;
     })
     .finally(() => {
-      inFlightStore.delete(fullKey);
+      if (inFlightStore.get(fullKey) === promise) {
+        inFlightStore.delete(fullKey);
+      }
     });
 
   inFlightStore.set(fullKey, promise);
