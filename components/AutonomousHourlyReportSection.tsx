@@ -38,13 +38,27 @@ interface HourlyReportsResponse {
 export function AutonomousHourlyReportSection() {
   const { user } = useAuth();
   const userId = user?.id;
-  const fallbackToday = getIstParts(new Date(), initialCached?.timezone).dateStr;
-  const initialDate =
-    getClientCache<string>(userId, "ui:hourly-reports:date") ?? fallbackToday;
-  const initialCached = getClientCache<HourlyReportsResponse>(
+  const cachedDate: string | null = getClientCache<string>(
     userId,
-    `hourly-reports:${initialDate}`
+    "ui:hourly-reports:date"
   );
+  const cachedForDate: HourlyReportsResponse | null = cachedDate
+    ? getClientCache<HourlyReportsResponse>(
+        userId,
+        `hourly-reports:${cachedDate}`
+      )
+    : null;
+  const fallbackToday: string = getIstParts(
+    new Date(),
+    cachedForDate?.timezone
+  ).dateStr;
+  const initialDate: string = cachedDate ?? fallbackToday;
+  const initialCached: HourlyReportsResponse | null =
+    cachedForDate ??
+    getClientCache<HourlyReportsResponse>(
+      userId,
+      `hourly-reports:${initialDate}`
+    );
 
   const [selectedDate, setSelectedDate] = useState<string>(initialDate);
   const [todayIst, setTodayIst] = useState<string>(

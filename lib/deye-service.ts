@@ -3069,11 +3069,11 @@ async function buildFallbackLivePayload(
   stale: boolean,
   configOverride?: PlantConfig
 ): Promise<LiveTelemetryPayload> {
-  const config =
+  const resolvedConfig: PlantConfig =
     configOverride ??
-    (await prisma.plantConfig.findUnique({ where: { userId } }).then(
-      (row) => row ?? prisma.plantConfig.create({ data: { userId } })
-    ));
+    (await prisma.plantConfig.findUnique({ where: { userId } })) ??
+    (await prisma.plantConfig.create({ data: { userId } }));
+  const config = resolvedConfig;
   const plantTz = resolvePlantTimezone(config.plantTimezone);
   const ist = getIstParts(new Date(), plantTz);
   const [latestLog, latestReading, todaySummary] = await Promise.all([
