@@ -63,6 +63,7 @@ interface OverVoltageResponse {
     todayDate: string;
     isToday: boolean;
     selectedDateLabel: string;
+    tzAbbr?: string;
   };
   config: {
     voltageNominal: number;
@@ -498,7 +499,7 @@ export default function OverVoltagePage() {
                 explanation={ev.explanation}
                 tip={ev.tip}
                 severity={ev.peakVoltageV >= config.voltageThreshold ? "critical" : "warning"}
-                timestampLabel={`${ev.timeLabel12h} IST`}
+                timestampLabel={`${ev.timeLabel12h} ${data?.navigation?.tzAbbr || ""}`.trim()}
                 badgeText={`${ev.peakVoltageV.toFixed(1)} V`}
                 metaChips={[
                   ev.durationLabel,

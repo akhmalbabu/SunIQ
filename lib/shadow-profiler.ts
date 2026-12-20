@@ -70,8 +70,9 @@ export function analyzeShadowProfileAndHealth(params: {
     gridVoltageV: number;
   }>;
   hourlyByDateMap: Record<string, HourlySolarWeather[]>;
+  plantTimezone?: string | null;
 }): ShadowProfilerResult {
-  // Deduplicate into 5-minute buckets per IST date (logs override older baseline readings)
+  // Deduplicate into 5-minute buckets per plant-local date (logs override older baseline readings)
   const bucketMap = new Map<
     string,
     {
@@ -83,7 +84,7 @@ export function analyzeShadowProfileAndHealth(params: {
   >();
 
   for (const r of params.readings) {
-    const parts = getIstParts(r.timestamp);
+    const parts = getIstParts(r.timestamp, params.plantTimezone);
     const min5 = Math.floor((parts.hour * 60 + parts.minute) / 5) * 5;
     const key = `${parts.dateStr}:${String(min5).padStart(4, "0")}`;
     bucketMap.set(key, {
@@ -130,6 +131,7 @@ export function analyzeShadowProfileAndHealth(params: {
       latitude: params.latitude,
       longitude: params.longitude,
       dateStr: sample.dateStr,
+      plantTimezone: params.plantTimezone,
     });
     if (
       sample.minuteOfDay < sunWin.sunriseMinute + 25 ||
@@ -143,6 +145,7 @@ export function analyzeShadowProfileAndHealth(params: {
       longitude: params.longitude,
       dateStr: sample.dateStr,
       minuteOfDay: sample.minuteOfDay,
+      plantTimezone: params.plantTimezone,
     });
     if (pos.elevationDeg < 10) continue;
 

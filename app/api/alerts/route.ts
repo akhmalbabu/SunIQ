@@ -1,14 +1,16 @@
 import { NextRequest, NextResponse, connection } from "next/server";
-import { requireAuth } from "@/lib/auth";
+import { requireAuthWithConfig } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { formatIstDateTime12h } from "@/lib/time";
+import { resolvePlantTimezone } from "@/lib/timezone";
 
 export async function GET(request: NextRequest) {
   await connection();
-  const auth = await requireAuth(request);
+  const auth = await requireAuthWithConfig(request);
   if (!auth.ok) return auth.response;
 
   try {
+    const plantTz = resolvePlantTimezone(auth.config.plantTimezone);
     const alerts = await prisma.inverterAlert.findMany({
       where: { userId: auth.user.id },
       orderBy: { timestamp: "desc" },
@@ -19,10 +21,11 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       {
         unreadCount,
+        timezone: plantTz,
         alerts: alerts.map((a) => ({
           id: a.id,
           timestampIso: a.timestamp.toISOString(),
-          timeLabel12h: formatIstDateTime12h(a.timestamp),
+          timeLabel12h: formatIstDateTime12h(a.timestamp, plantTz),
           severity: a.severity,
           category: a.category,
           title: a.title,
@@ -42,7 +45,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function PATCH(request: NextRequest) {
-  const auth = await requireAuth(request);
+  const auth = await requireAuthWithConfig(request);
   if (!auth.ok) return auth.response;
 
   try {

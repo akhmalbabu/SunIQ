@@ -22,6 +22,23 @@ import {
   makeIstDate,
   shiftIstDate,
 } from "./time";
+import {
+  evaluateMidnightStandbyReset,
+  formatPlantIso,
+  isValidTimeZone,
+  resolvePlantTimezone,
+  resolveTimezoneFromCoordinates,
+} from "./timezone";
+import {
+  ACTIVE_GENERATION_THRESHOLD_W,
+  computeUnifiedSolarMetrics,
+  normalizeCurrentToAmps,
+  normalizeEnergyToKwh,
+  normalizeFrequencyToHz,
+  normalizePowerToWatts,
+  normalizeVoltageToVolts,
+  roundTo,
+} from "./solarCalculations";
 import { computeSunriseSunsetForDate, resolvePlantCoordinates } from "./sun-astronomy";
 
 function sleep(ms: number): Promise<void> {
@@ -318,11 +335,14 @@ async function ensureValidDeyeToken(
   return { ok: true as const, token: auth.token, config: updated };
 }
 
-function parseUnixEpochToIstDate(rawEpoch: unknown): string | null {
+function parseUnixEpochToIstDate(
+  rawEpoch: unknown,
+  plantTimezone?: string | null
+): string | null {
   const num = Number(rawEpoch);
   if (!num || Number.isNaN(num) || num < 1_262_304_000) return null; // before 2010
   const ms = num > 10_000_000_000 ? num : num * 1000;
-  return getIstParts(new Date(ms)).dateStr;
+  return getIstParts(new Date(ms), plantTimezone).dateStr;
 }
 
 function extractStationAndDevices(json: Record<string, unknown>) {
@@ -362,8 +382,17 @@ function extractStationAndDevices(json: Record<string, unknown>) {
     }
   }
 
-  const startDate =
-    parseUnixEpochToIstDate(station.startOperatingTime ?? station.operatingTime ?? station.createTime);
+  const rawTzCandidate =
+    station.timeZone ?? station.timezone ?? station.timeZoneId ?? station.tz;
+  const stationTimezone =
+    typeof rawTzCandidate === "string" && isValidTimeZone(rawTzCandidate)
+      ? rawTzCandidate.trim()
+      : null;
+
+  const startDate = parseUnixEpochToIstDate(
+    station.startOperatingTime ?? station.operatingTime ?? station.createTime,
+    stationTimezone
+  );
 
   const rawLat = optNum(station.locationLat ?? station.latitude ?? station.lat);
   const rawLng = optNum(station.locationLng ?? station.longitude ?? station.lng);
@@ -383,6 +412,7 @@ function extractStationAndDevices(json: Record<string, unknown>) {
     startDate,
     locationLat,
     locationLng,
+    stationTimezone,
     stationName: station.name ? String(station.name) : null,
     installedCapacityKw:
       station.installedCapacity !== undefined ? Number(station.installedCapacity) : null,
@@ -404,19 +434,37 @@ function buildKeyLookup(dataList: Array<Record<string, unknown>>) {
   return map;
 }
 
+type MetricKind = "raw" | "powerW" | "energyKwh" | "voltageV" | "currentA" | "freqHz";
+
 function pickMetric(
   map: Map<string, { val: number; unit: string; raw: unknown }>,
   candidates: string[],
-  convertKwToW = false
+  kindOrConvertKwToW: boolean | MetricKind = false
 ): number | null {
+  const kind: MetricKind =
+    typeof kindOrConvertKwToW === "string"
+      ? kindOrConvertKwToW
+      : kindOrConvertKwToW
+      ? "powerW"
+      : "raw";
+
   for (const cand of candidates) {
     const found = map.get(cand.toLowerCase());
     if (found !== undefined) {
-      let v = found.val;
-      if (convertKwToW && found.unit.toLowerCase() === "kw") {
-        v = v * 1000;
+      switch (kind) {
+        case "powerW":
+          return normalizePowerToWatts(found.val, found.unit);
+        case "energyKwh":
+          return normalizeEnergyToKwh(found.val, found.unit);
+        case "voltageV":
+          return normalizeVoltageToVolts(found.val, found.unit);
+        case "currentA":
+          return normalizeCurrentToAmps(found.val, found.unit);
+        case "freqHz":
+          return normalizeFrequencyToHz(found.val, found.unit);
+        default:
+          return found.val;
       }
-      return v;
     }
   }
   return null;
@@ -460,16 +508,20 @@ function extractDailyEnergyCounters(params: {
 
   const devMap = buildKeyLookup(params.devDataArr);
   const rawGridFeedIn =
-    pickMetric(devMap, [
-      "DailyGridFeedIn",
-      "DailyGridExport",
-      "DayGridFeedIn",
-      "DailyEnergySold",
-      "DailyFeedInEnergy",
-      "DayExportEnergy",
-      "DailySellEnergy",
-      "GridFeedIn",
-    ]) ??
+    pickMetric(
+      devMap,
+      [
+        "DailyGridFeedIn",
+        "DailyGridExport",
+        "DayGridFeedIn",
+        "DailyEnergySold",
+        "DailyFeedInEnergy",
+        "DayExportEnergy",
+        "DailySellEnergy",
+        "GridFeedIn",
+      ],
+      "energyKwh"
+    ) ??
     optNum(
       params.stData.dayGridEnergy ??
         params.stData.dailyGridEnergy ??
@@ -477,14 +529,18 @@ function extractDailyEnergyCounters(params: {
     );
 
   const rawPurchased =
-    pickMetric(devMap, [
-      "DailyEnergyPurchased",
-      "DailyEnergyBought",
-      "DayEnergyPurchased",
-      "DailyGridImport",
-      "DailyBuyEnergy",
-      "DailyImportEnergy",
-    ]) ??
+    pickMetric(
+      devMap,
+      [
+        "DailyEnergyPurchased",
+        "DailyEnergyBought",
+        "DayEnergyPurchased",
+        "DailyGridImport",
+        "DailyBuyEnergy",
+        "DailyImportEnergy",
+      ],
+      "energyKwh"
+    ) ??
     optNum(
       params.stData.dayPurchaseEnergy ??
         params.stData.dailyPurchaseEnergy ??
@@ -492,12 +548,16 @@ function extractDailyEnergyCounters(params: {
     );
 
   const rawDailyCons =
-    pickMetric(devMap, [
-      "DailyConsumption",
-      "DayConsumption",
-      "DailyUseEnergy",
-      "DailyLoadEnergy",
-    ]) ??
+    pickMetric(
+      devMap,
+      [
+        "DailyConsumption",
+        "DayConsumption",
+        "DailyUseEnergy",
+        "DailyLoadEnergy",
+      ],
+      "energyKwh"
+    ) ??
     optNum(
       params.stData.dayConsumption ??
         params.stData.dailyConsumption ??
@@ -617,151 +677,187 @@ function parseDeyeDeviceTelemetry(
     )
   );
 
-  const dayEnergyFromDevice = pickMetric(map, [
-    "DailyActiveProduction",
-    "DailyProduction",
-    "DayEnergy",
-    "DailyEnergy",
-    "GenerationValue",
-    "E_day",
-  ]);
-  const dayEnergyKwh = Number(
-    (
+  const dayEnergyFromDevice = pickMetric(
+    map,
+    [
+      "DailyActiveProduction",
+      "DailyProduction",
+      "DayEnergy",
+      "DailyEnergy",
+      "GenerationValue",
+      "E_day",
+    ],
+    "energyKwh"
+  );
+  const dayEnergyKwh = roundTo(
+    Math.max(
+      0,
       dayEnergyFromDevice ??
-      (Number.isNaN(Number(stData.dayEnergy ?? stData.generationValue))
-        ? 0
-        : Number(stData.dayEnergy ?? stData.generationValue))
-    ).toFixed(2)
+        optNum(stData.dayEnergy ?? stData.generationValue) ??
+        0
+    ),
+    2
   );
 
-  const totalEnergyFromDevice = pickMetric(map, [
-    "TotalActiveProduction",
-    "TotalProduction",
-    "Total Generation",
-    "TotalGeneration",
-    "TotalEnergy",
-    "E_total",
-  ]);
-  const totalEnergyKwh = Number(
-    (
+  const totalEnergyFromDevice = pickMetric(
+    map,
+    [
+      "TotalActiveProduction",
+      "TotalProduction",
+      "Total Generation",
+      "TotalGeneration",
+      "TotalEnergy",
+      "E_total",
+    ],
+    "energyKwh"
+  );
+  const totalEnergyKwh = roundTo(
+    Math.max(
+      0,
       totalEnergyFromDevice ??
-      (Number.isNaN(Number(stData.generationTotal ?? stData.totalEnergy))
-        ? 0
-        : Number(stData.generationTotal ?? stData.totalEnergy))
-    ).toFixed(2)
+        optNum(stData.generationTotal ?? stData.totalEnergy) ??
+        0
+    ),
+    2
   );
 
-  const gridVoltageV = Number(
-    (
-      pickMetric(map, [
-        "ACVoltageRUA",
-        "ABLineVoltage",
-        "ACVoltageR",
-        "GridVoltageR",
-        "GridVoltageL1",
-        "GridVoltage",
-        "PhaseAVoltage",
-        "Ua",
-        "VacR",
-        "ACVoltage",
-      ]) ?? 232.0
-    ).toFixed(1)
+  const gridVoltageV = roundTo(
+    Math.max(
+      0,
+      pickMetric(
+        map,
+        [
+          "ACVoltageRUA",
+          "ABLineVoltage",
+          "ACVoltageR",
+          "GridVoltageR",
+          "GridVoltageL1",
+          "GridVoltage",
+          "PhaseAVoltage",
+          "Ua",
+          "VacR",
+          "ACVoltage",
+        ],
+        "voltageV"
+      ) ?? (rawDataList.length > 0 ? 0 : 0)
+    ),
+    1
   );
 
-  const gridCurrentA = Number(
-    (
-      pickMetric(map, [
-        "ACCurrentRUA",
-        "ACCurrentR",
-        "GridCurrentR",
-        "GridCurrentL1",
-        "GridCurrent",
-        "PhaseACurrent",
-        "Ia",
-        "IacR",
-        "ACCurrent",
-      ]) ?? (gridVoltageV > 100 ? powerW / gridVoltageV : 0)
-    ).toFixed(2)
+  const gridCurrentA = roundTo(
+    Math.max(
+      0,
+      pickMetric(
+        map,
+        [
+          "ACCurrentRUA",
+          "ACCurrentR",
+          "GridCurrentR",
+          "GridCurrentL1",
+          "GridCurrent",
+          "PhaseACurrent",
+          "Ia",
+          "IacR",
+          "ACCurrent",
+        ],
+        "currentA"
+      ) ?? (gridVoltageV > 100 ? powerW / gridVoltageV : 0)
+    ),
+    2
   );
 
-  const acVoltageV = Number(
-    (
-      pickMetric(map, [
-        "ACOutputVoltageR",
-        "ACVoltageRUA",
-        "ABLineVoltage",
-        "InverterVoltage",
-        "ACVoltageR",
-        "ACVoltage",
-      ]) ?? gridVoltageV
-    ).toFixed(1)
+  const acVoltageV = roundTo(
+    Math.max(
+      0,
+      pickMetric(
+        map,
+        [
+          "ACOutputVoltageR",
+          "ACVoltageRUA",
+          "ABLineVoltage",
+          "InverterVoltage",
+          "ACVoltageR",
+          "ACVoltage",
+        ],
+        "voltageV"
+      ) ?? gridVoltageV
+    ),
+    1
   );
 
-  const acCurrentA = Number(
-    (
-      pickMetric(map, [
-        "ACOutputCurrentR",
-        "ACCurrentRUA",
-        "InverterCurrent",
-        "ACCurrentR",
-        "ACCurrent",
-      ]) ?? (acVoltageV > 100 ? powerW / acVoltageV : 0)
-    ).toFixed(2)
+  const acCurrentA = roundTo(
+    Math.max(
+      0,
+      pickMetric(
+        map,
+        [
+          "ACOutputCurrentR",
+          "ACCurrentRUA",
+          "InverterCurrent",
+          "ACCurrentR",
+          "ACCurrent",
+        ],
+        "currentA"
+      ) ?? (acVoltageV > 100 ? powerW / acVoltageV : 0)
+    ),
+    2
   );
 
-  const pv1VoltageV = Number(
-    (
-      pickMetric(map, [
-        "DCVoltagePV1",
-        "DCVoltage1",
-        "PV1Voltage",
-        "Vpv1",
-        "PVVoltage1",
-      ]) ?? 0
-    ).toFixed(1)
+  const pv1VoltageV = roundTo(
+    Math.max(
+      0,
+      pickMetric(
+        map,
+        ["DCVoltagePV1", "DCVoltage1", "PV1Voltage", "Vpv1", "PVVoltage1"],
+        "voltageV"
+      ) ?? 0
+    ),
+    1
   );
-  const pv1CurrentA = Number(
-    (
-      pickMetric(map, [
-        "DCCurrentPV1",
-        "DCCurrent1",
-        "PV1Current",
-        "Ipv1",
-        "PVCurrent1",
-      ]) ?? 0
-    ).toFixed(2)
+  const pv1CurrentA = roundTo(
+    Math.max(
+      0,
+      pickMetric(
+        map,
+        ["DCCurrentPV1", "DCCurrent1", "PV1Current", "Ipv1", "PVCurrent1"],
+        "currentA"
+      ) ?? 0
+    ),
+    2
   );
-  const pv2VoltageV = Number(
-    (
-      pickMetric(map, [
-        "DCVoltagePV2",
-        "DCVoltage2",
-        "PV2Voltage",
-        "Vpv2",
-        "PVVoltage2",
-      ]) ?? 0
-    ).toFixed(1)
+  const pv2VoltageV = roundTo(
+    Math.max(
+      0,
+      pickMetric(
+        map,
+        ["DCVoltagePV2", "DCVoltage2", "PV2Voltage", "Vpv2", "PVVoltage2"],
+        "voltageV"
+      ) ?? 0
+    ),
+    1
   );
-  const pv2CurrentA = Number(
-    (
-      pickMetric(map, [
-        "DCCurrentPV2",
-        "DCCurrent2",
-        "PV2Current",
-        "Ipv2",
-        "PVCurrent2",
-      ]) ?? 0
-    ).toFixed(2)
+  const pv2CurrentA = roundTo(
+    Math.max(
+      0,
+      pickMetric(
+        map,
+        ["DCCurrentPV2", "DCCurrent2", "PV2Current", "Ipv2", "PVCurrent2"],
+        "currentA"
+      ) ?? 0
+    ),
+    2
   );
 
-  const dcCurrentA = Number((pv1CurrentA + pv2CurrentA).toFixed(2));
+  const dcCurrentA = roundTo(pv1CurrentA + pv2CurrentA, 2);
   const activeVoltages = [pv1VoltageV, pv2VoltageV].filter((v) => v > 10);
-  const dcVoltageV = Number(
-    (
+  const dcVoltageV = roundTo(
+    Math.max(
+      0,
       activeVoltages.length > 0
         ? activeVoltages.reduce((s, v) => s + v, 0) / activeVoltages.length
-        : pickMetric(map, ["DCVoltage", "PVVoltage"]) ?? 0
-    ).toFixed(1)
+        : pickMetric(map, ["DCVoltage", "PVVoltage"], "voltageV") ?? 0
+    ),
+    1
   );
 
   const dcPowerFromStrings = pv1VoltageV * pv1CurrentA + pv2VoltageV * pv2CurrentA;
@@ -790,16 +886,20 @@ function parseDeyeDeviceTelemetry(
   );
   const efficiencyPct = computeDcToAcEfficiencyPct(powerW, dcInputW);
 
-  const gridFrequencyHz = Number(
-    (
-      pickMetric(map, [
-        "ACOutputFrequencyR",
-        "GridFrequency",
-        "ACFrequency",
-        "Frequency",
-        "Fac",
-      ]) ?? 50.0
-    ).toFixed(2)
+  const rawFreq = pickMetric(
+    map,
+    [
+      "ACOutputFrequencyR",
+      "GridFrequency",
+      "ACFrequency",
+      "Frequency",
+      "Fac",
+    ],
+    "freqHz"
+  );
+  const gridFrequencyHz = roundTo(
+    rawFreq !== null && rawFreq >= 30 && rawFreq <= 70 ? rawFreq : 50.0,
+    2
   );
   const rawTemp = pickMetric(map, [
     "DCACTemperature",
@@ -905,14 +1005,16 @@ async function detectAndStoreVoltageEvent(params: {
   thresholdV: number;
   latitude?: number | null;
   longitude?: number | null;
+  plantTimezone?: string | null;
   source: string;
 }) {
-  const ist = getIstParts(params.timestamp);
+  const ist = getIstParts(params.timestamp, params.plantTimezone);
   const coords = resolvePlantCoordinates(params.latitude, params.longitude);
   const sunWin = computeSunriseSunsetForDate({
     latitude: coords.latitude,
     longitude: coords.longitude,
     dateStr: ist.dateStr,
+    plantTimezone: params.plantTimezone,
   });
   const minOfDay = ist.hour * 60 + ist.minute;
   const inSunlitHours =
@@ -1098,6 +1200,28 @@ export async function loginAndSyncDeye(
     ]);
   }
 
+  const resolvedLat =
+    discovered?.locationLat !== null && discovered?.locationLat !== undefined
+      ? discovered.locationLat
+      : existing.latitude;
+  const resolvedLng =
+    discovered?.locationLng !== null && discovered?.locationLng !== undefined
+      ? discovered.locationLng
+      : existing.longitude;
+  let resolvedPlantTz = discovered?.stationTimezone ?? existing.plantTimezone ?? null;
+  if (
+    !resolvedPlantTz ||
+    (discovered?.locationLat !== null &&
+      discovered?.locationLat !== undefined &&
+      discovered?.locationLng !== null &&
+      discovered?.locationLng !== undefined)
+  ) {
+    const lookedUpTz = await resolveTimezoneFromCoordinates(resolvedLat, resolvedLng);
+    if (lookedUpTz) {
+      resolvedPlantTz = lookedUpTz;
+    }
+  }
+
   await prisma.plantConfig.update({
     where: { userId },
     data: {
@@ -1120,6 +1244,7 @@ export async function loginAndSyncDeye(
       ...(discovered?.locationLng !== null && discovered?.locationLng !== undefined
         ? { longitude: discovered.locationLng }
         : {}),
+      ...(resolvedPlantTz ? { plantTimezone: resolvedPlantTz } : {}),
       capacityKw:
         discovered?.installedCapacityKw && discovered.installedCapacityKw > 0.5
           ? discovered.installedCapacityKw
@@ -1195,6 +1320,7 @@ async function detectPlantStartDate(params: {
   token: string;
   existingStartDate: string | null;
   todayIst: string;
+  plantTimezone?: string | null;
 }): Promise<string> {
   // 1. Check station/listWithDevice and station/detail for startOperatingTime
   try {
@@ -1216,7 +1342,8 @@ async function detectPlantStartDate(params: {
     const detailData =
       (detailResp.json.data as Record<string, unknown> | undefined) ?? detailResp.json;
     const detailDate = parseUnixEpochToIstDate(
-      detailData.startOperatingTime ?? detailData.operatingTime ?? detailData.createTime
+      detailData.startOperatingTime ?? detailData.operatingTime ?? detailData.createTime,
+      params.plantTimezone
     );
     if (detailDate && detailDate <= params.todayIst) {
       return detailDate;
@@ -1243,7 +1370,9 @@ async function detectPlantStartDate(params: {
     for (const item of items) {
       const y =
         Number(item.year ?? 0) ||
-        (item.dateTime ? getIstParts(new Date(Number(item.dateTime) * 1000)).year : 0);
+        (item.dateTime
+          ? getIstParts(new Date(Number(item.dateTime) * 1000), params.plantTimezone).year
+          : 0);
       const gen = Number(item.generationValue ?? item.generation ?? 0);
       if (y >= 2010 && y <= currentYear && gen > 0) {
         activeYears.push(y);
@@ -1293,6 +1422,7 @@ async function scanAndPersistVoltageAndTripEpisodes(params: {
   }>;
   warningV: number;
   thresholdV: number;
+  plantTimezone?: string | null;
 }) {
   if (params.samples.length === 0) return;
 
@@ -1308,7 +1438,7 @@ async function scanAndPersistVoltageAndTripEpisodes(params: {
   const voltageEpisodes: VoltageEpisode[] = [];
   for (const s of params.samples) {
     if (s.gridVoltageV >= params.thresholdV) {
-      const isTrip = isDaytimeWindowIst(s.ts) && s.powerW < 80;
+      const isTrip = isDaytimeWindowIst(s.ts, params.plantTimezone) && s.powerW < 80;
       if (
         activeEp &&
         s.ts.getTime() - activeEp.lastTs.getTime() <= 10 * 60_000
@@ -1385,7 +1515,7 @@ async function scanAndPersistVoltageAndTripEpisodes(params: {
     });
   }
 
-  // 2. Scan for sudden daytime output drops (09:00 AM - 04:00 PM IST) while sun is on panels
+  // 2. Scan for sudden daytime output drops (09:00 AM - 04:00 PM plant local time) while sun is on panels
   let dropEp: {
     startTs: Date;
     lastTs: Date;
@@ -1396,7 +1526,7 @@ async function scanAndPersistVoltageAndTripEpisodes(params: {
   let lastStrongTs = 0;
 
   for (const s of params.samples) {
-    const inDayWindow = isDaytimeWindowIst(s.ts);
+    const inDayWindow = isDaytimeWindowIst(s.ts, params.plantTimezone);
     if (inDayWindow && s.powerW >= 800) {
       lastStrongPowerW = s.powerW;
       lastStrongTs = s.ts.getTime();
@@ -1485,6 +1615,7 @@ async function syncDeyeAlertsWindow(params: {
   thresholdV: number;
   startSec: number;
   endSec: number;
+  plantTimezone?: string | null;
 }): Promise<number> {
   let syncedAlerts = 0;
   for (let page = 1; page <= 4; page++) {
@@ -1566,7 +1697,7 @@ async function syncDeyeAlertsWindow(params: {
         const roundedTs = new Date(
           Math.floor(ts.getTime() / (5 * 60_000)) * 5 * 60_000
         );
-        const isDayTrip = isDaytimeWindowIst(roundedTs);
+        const isDayTrip = isDaytimeWindowIst(roundedTs, params.plantTimezone);
         await prisma.voltageEvent.upsert({
           where: {
             userId_timestamp_peakVoltageV: {
@@ -1601,7 +1732,7 @@ async function syncDeyeAlertsWindow(params: {
         const roundedTs = new Date(
           Math.floor(ts.getTime() / (5 * 60_000)) * 5 * 60_000
         );
-        const isDayTrip = isDaytimeWindowIst(roundedTs);
+        const isDayTrip = isDaytimeWindowIst(roundedTs, params.plantTimezone);
         await prisma.voltageEvent.upsert({
           where: {
             userId_timestamp_peakVoltageV: {
@@ -1975,8 +2106,9 @@ export async function recoverPastDateTelemetryAndAlerts(
       where: { userId_date: { userId, date: dateStr } },
     }),
     (async () => {
+      const plantTz = resolvePlantTimezone(config.plantTimezone);
       if (!config.inverterSn) return 0;
-      const startSec = Math.floor(makeIstDate(dateStr, 0, 0, 0).getTime() / 1000) - 3600;
+      const startSec = Math.floor(makeIstDate(dateStr, 0, 0, 0, plantTz).getTime() / 1000) - 3600;
       const endSec = Math.min(Math.floor(Date.now() / 1000), startSec + 48 * 3600);
       if (endSec <= startSec) return 0;
       return syncDeyeAlertsWindow({
@@ -1994,6 +2126,8 @@ export async function recoverPastDateTelemetryAndAlerts(
 
   // Also recover DailySummary if missing for that date
   if (!existingDay) {
+    const plantTz = resolvePlantTimezone(config.plantTimezone);
+    const todayLocal = getIstParts(new Date(), plantTz).dateStr;
     const dailyResp = await postDeyeJson(
       `${baseUrl}/station/history`,
       {
@@ -2013,7 +2147,7 @@ export async function recoverPastDateTelemetryAndAlerts(
         y && m && d
           ? `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`
           : item.dateTime
-          ? getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr
+          ? getIstParts(new Date(Number(item.dateTime) * 1000), plantTz).dateStr
           : "";
       return ds === dateStr;
     });
@@ -2046,7 +2180,7 @@ export async function recoverPastDateTelemetryAndAlerts(
           consumptionKwh: normalized.consumptionKwh,
           peakVoltageV: res.peakVoltageV,
           savingsInr: savings,
-          isCompleted: dateStr < getIstParts().dateStr,
+          isCompleted: dateStr < todayLocal,
           source: "deye",
         },
         create: {
@@ -2058,7 +2192,7 @@ export async function recoverPastDateTelemetryAndAlerts(
           consumptionKwh: normalized.consumptionKwh,
           peakVoltageV: res.peakVoltageV,
           savingsInr: savings,
-          isCompleted: dateStr < getIstParts().dateStr,
+          isCompleted: dateStr < todayLocal,
           source: "deye",
         },
       });
@@ -2100,6 +2234,14 @@ export async function syncDeyeData(
       );
       const discovered = extractStationAndDevices(stationResp.json);
       if (discovered) {
+        let nextTz = discovered.stationTimezone ?? config.plantTimezone ?? null;
+        if (!nextTz || (discovered.locationLat !== null && discovered.locationLng !== null)) {
+          const lookedUp = await resolveTimezoneFromCoordinates(
+            discovered.locationLat ?? config.latitude,
+            discovered.locationLng ?? config.longitude
+          );
+          if (lookedUp) nextTz = lookedUp;
+        }
         config = await prisma.plantConfig.update({
           where: { userId },
           data: {
@@ -2109,6 +2251,7 @@ export async function syncDeyeData(
             plantStartDate: discovered.startDate ?? config.plantStartDate,
             ...(discovered.locationLat !== null ? { latitude: discovered.locationLat } : {}),
             ...(discovered.locationLng !== null ? { longitude: discovered.locationLng } : {}),
+            ...(nextTz ? { plantTimezone: nextTz } : {}),
           },
         });
       }
@@ -2143,9 +2286,31 @@ export async function syncDeyeData(
       }
     );
     void _syncDcInputW;
+    const plantTz = resolvePlantTimezone(config.plantTimezone);
     const roundedLiveTs = new Date(Math.floor(live.timestamp.getTime() / 60_000) * 60_000);
     const now = new Date();
-    const nowIst = getIstParts(now);
+    const nowIst = getIstParts(now, plantTz);
+    const todayIst = nowIst.dateStr;
+
+    const existingTodaySummary = await prisma.dailySummary.findUnique({
+      where: { userId_date: { userId, date: todayIst } },
+    });
+    const hasActiveTodayGen = Boolean(
+      (existingTodaySummary && existingTodaySummary.peakPowerW > 25) ||
+        live.powerW > 25 ||
+        _syncDcInputW > 25
+    );
+    const standbyCheck = evaluateMidnightStandbyReset({
+      lastReadingTimestamp: live.timestamp,
+      plantTimezone: plantTz,
+      now,
+      powerW: live.powerW,
+      dcInputW: _syncDcInputW,
+      todayKwh: live.dayEnergyKwh,
+      hasActiveTodayGeneration: hasActiveTodayGen,
+    });
+    const effectiveSyncPowerW = standbyCheck.powerW;
+    const effectiveSyncDayKwh = standbyCheck.todayKwh;
 
     await Promise.all([
       prisma.telemetryReading.upsert({
@@ -2167,21 +2332,28 @@ export async function syncDeyeData(
           source: "deye",
         },
       }),
-      recordMinuteTelemetryLog(userId, { ...live, dcInputW: _syncDcInputW }, nowIst.dateStr, nowIst.hour, nowIst.minute),
+      recordMinuteTelemetryLog(
+        userId,
+        { ...live, powerW: effectiveSyncPowerW, dayEnergyKwh: effectiveSyncDayKwh, dcInputW: _syncDcInputW },
+        nowIst.dateStr,
+        nowIst.hour,
+        nowIst.minute,
+        plantTz
+      ),
       detectAndStoreVoltageEvent({
         userId,
         timestamp: roundedLiveTs,
         gridVoltageV: live.gridVoltageV,
-        powerW: live.powerW,
+        powerW: effectiveSyncPowerW,
         warningV: config.voltageWarning,
         thresholdV: config.voltageThreshold,
         latitude: config.latitude,
         longitude: config.longitude,
+        plantTimezone: plantTz,
         source: "deye",
       }),
     ]);
 
-    const todayIst = getIstParts().dateStr;
     let syncedPoints = 1;
     let syncedDays = 0;
     let syncedMonths = 0;
@@ -2239,11 +2411,14 @@ export async function syncDeyeData(
       config.exportTariffInr
     );
 
-    // Upsert today's DailySummary
+    // Upsert today's DailySummary (skip overwriting with stale yesterday counter during night standby)
+    const todaySummaryGenKwh = standbyCheck.isNightStandbyNewDay
+      ? existingTodaySummary?.generationKwh ?? 0
+      : effectiveSyncDayKwh;
     await prisma.dailySummary.upsert({
       where: { userId_date: { userId, date: todayIst } },
       update: {
-        generationKwh: live.dayEnergyKwh,
+        generationKwh: todaySummaryGenKwh,
         exportKwh: todayExportKwh,
         importKwh: todayImportKwh,
         consumptionKwh: todayConsumptionKwh,
@@ -2256,7 +2431,7 @@ export async function syncDeyeData(
       create: {
         userId,
         date: todayIst,
-        generationKwh: live.dayEnergyKwh,
+        generationKwh: todaySummaryGenKwh,
         exportKwh: todayExportKwh,
         importKwh: todayImportKwh,
         consumptionKwh: todayConsumptionKwh,
@@ -2279,6 +2454,7 @@ export async function syncDeyeData(
         token,
         existingStartDate: config.plantStartDate,
         todayIst,
+        plantTimezone: plantTz,
       });
 
       const startYear = Number(detectedStartDate.slice(0, 4));
@@ -2299,7 +2475,9 @@ export async function syncDeyeData(
         .map((item) => {
           const y =
             Number(item.year ?? 0) ||
-            (item.dateTime ? getIstParts(new Date(Number(item.dateTime) * 1000)).year : 0);
+            (item.dateTime
+              ? getIstParts(new Date(Number(item.dateTime) * 1000), plantTz).year
+              : 0);
           if (!y) return null;
           const yearStr = String(y);
           const norm = resolveHistoryEnergySummary({
@@ -2382,7 +2560,7 @@ export async function syncDeyeData(
             if (year && month) {
               ym = `${year}-${String(month).padStart(2, "0")}`;
             } else if (item.dateTime) {
-              ym = getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr.slice(0, 7);
+              ym = getIstParts(new Date(Number(item.dateTime) * 1000), plantTz).dateStr.slice(0, 7);
             }
             if (!ym) return null;
 
@@ -2464,7 +2642,7 @@ export async function syncDeyeData(
             if (year && month && day) {
               dateStr = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
             } else if (item.dateTime) {
-              dateStr = getIstParts(new Date(Number(item.dateTime) * 1000)).dateStr;
+              dateStr = getIstParts(new Date(Number(item.dateTime) * 1000), plantTz).dateStr;
             }
             if (!dateStr) return null;
 
@@ -2594,10 +2772,13 @@ export interface LiveTelemetryPayload {
   deyeConnected: boolean;
   cached: boolean;
   stale: boolean;
+  timezone: string;
+  localTime: string;
   dateStr: string;
   minuteKey: string;
   timeLabel: string;
   fetchedAtIso: string;
+  lastReadingAtIso: string;
   inverterTime12h: string;
   lastSyncedLabel: string;
   powerFlow: {
@@ -2674,10 +2855,11 @@ async function recordMinuteTelemetryLog(
   live: ReturnType<typeof parseDeyeDeviceTelemetry>,
   dateStr: string,
   hour24: number,
-  minute: number
+  minute: number,
+  plantTimezone?: string | null
 ) {
   const minuteKey = `${String(hour24).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
-  const bucketTs = makeIstDate(dateStr, hour24, minute, 0);
+  const bucketTs = makeIstDate(dateStr, hour24, minute, 0, plantTimezone);
 
   await prisma.telemetryLog.upsert({
     where: {
@@ -2751,19 +2933,13 @@ function buildLivePayloadFromMetrics(params: {
   warningV: number;
   thresholdV: number;
   hasData: boolean;
+  plantTimezone?: string | null;
+  hasActiveTodayGeneration?: boolean;
 }): LiveTelemetryPayload {
-  const ist = getIstParts(params.now);
+  const tz = resolvePlantTimezone(params.plantTimezone);
+  const ist = getIstParts(params.now, tz);
   const minuteKey = `${String(ist.hour).padStart(2, "0")}:${String(ist.minute).padStart(2, "0")}`;
   const timeLabel = formatHourMinute12h(ist.hour, ist.minute);
-  const isGenerating = params.powerW >= 25;
-  const isDaytime = ist.hour >= 6 && ist.hour < 18;
-  const liveStatus = isGenerating
-    ? "Generating"
-    : params.hasData
-    ? isDaytime
-      ? "Low Light"
-      : "Standby"
-    : "Awaiting Sync";
 
   const resolvedDcInputW =
     params.dcInputW !== undefined && params.dcInputW >= 0
@@ -2775,13 +2951,45 @@ function buildLivePayloadFromMetrics(params: {
               params.pv2VoltageV * params.pv2CurrentA
           )
         );
+
+  // Midnight Rollover, Unit Conversion & Status strictly via single source of truth
+  const unified = computeUnifiedSolarMetrics({
+    plantTimezone: tz,
+    now: params.now,
+    lastReadingTimestamp: params.inverterTs,
+    powerW: params.powerW,
+    dcInputW: resolvedDcInputW,
+    todayKwh: params.todayKwh,
+    targetKwh: 0,
+    gridVoltageV: params.gridVoltageV,
+    acVoltageV: params.acVoltageV,
+    acCurrentA: params.acCurrentA,
+    gridCurrentA: params.gridCurrentA,
+    pvVoltageV: params.dcVoltageV,
+    pvCurrentA: params.dcCurrentA,
+    exportPowerW: params.gridPowerW,
+    importPowerW: params.purchasePowerW,
+    externalCtInstalled: params.externalCtInstalled,
+    voltageThreshold: params.thresholdV,
+    hasActiveTodayGeneration: params.hasActiveTodayGeneration,
+    deyeConnected: params.deyeConnected,
+    isOk: params.ok,
+    isStale: params.stale,
+    hasData: params.hasData,
+  });
+
+  const effectivePowerW = unified.powerW;
+  const effectiveTodayKwh = unified.todayKwh;
+  const isGenerating = effectivePowerW >= ACTIVE_GENERATION_THRESHOLD_W;
+  const liveStatus = unified.status;
+
   const realEfficiencyPct = computeDcToAcEfficiencyPct(
-    params.powerW,
-    resolvedDcInputW
+    effectivePowerW,
+    unified.dcInputW
   );
 
   const resolvedHomeLoadW = resolveStoredHomeLoadW({
-    generationPowerW: params.powerW,
+    generationPowerW: effectivePowerW,
     exportPowerW: params.gridPowerW,
     importPowerW: params.purchasePowerW,
     consumptionPowerW: params.consumptionPowerW,
@@ -2790,10 +2998,10 @@ function buildLivePayloadFromMetrics(params: {
 
   const resolvedGridPowerW = params.externalCtInstalled
     ? Math.round(params.gridPowerW)
-    : params.powerW > 0
+    : effectivePowerW > 0
     ? params.gridPowerW > 0
       ? Math.round(params.gridPowerW)
-      : Math.round(params.powerW)
+      : Math.round(effectivePowerW)
     : 0;
   const resolvedPurchasePowerW = params.externalCtInstalled
     ? Math.round(params.purchasePowerW)
@@ -2804,30 +3012,35 @@ function buildLivePayloadFromMetrics(params: {
     deyeConnected: params.deyeConnected,
     cached: params.cached,
     stale: params.stale,
+    timezone: tz,
+    localTime: formatPlantIso(params.now, tz),
     dateStr: ist.dateStr,
     minuteKey,
     timeLabel,
     fetchedAtIso: params.now.toISOString(),
-    inverterTime12h: params.hasData ? formatIstTime12h(params.inverterTs) : "--:--",
-    lastSyncedLabel: params.hasData ? formatIstDateTime12h(params.now) : "Awaiting Sync",
+    lastReadingAtIso: Number.isNaN(params.inverterTs.getTime())
+      ? params.now.toISOString()
+      : params.inverterTs.toISOString(),
+    inverterTime12h: params.hasData ? formatIstTime12h(params.inverterTs, tz) : "--:--",
+    lastSyncedLabel: params.hasData ? formatIstDateTime12h(params.now, tz) : "Awaiting Sync",
     powerFlow: {
       externalCtInstalled: params.externalCtInstalled,
-      generationPowerW: Math.round(params.powerW),
-      dcInputW: resolvedDcInputW,
+      generationPowerW: Math.round(effectivePowerW),
+      dcInputW: unified.dcInputW,
       efficiencyPct: realEfficiencyPct,
       consumptionPowerW: resolvedHomeLoadW,
       exportPowerW: resolvedGridPowerW,
       importPowerW: resolvedPurchasePowerW,
-      lastUpdated12h: params.hasData ? formatIstTime12h(params.inverterTs) : "--:--",
+      lastUpdated12h: params.hasData ? formatIstTime12h(params.inverterTs, tz) : "--:--",
     },
     metrics: {
       externalCtInstalled: params.externalCtInstalled,
-      generationPowerW: Math.round(params.powerW),
-      dcInputW: resolvedDcInputW,
+      generationPowerW: Math.round(effectivePowerW),
+      dcInputW: unified.dcInputW,
       gridPowerW: resolvedGridPowerW,
       purchasePowerW: resolvedPurchasePowerW,
       consumptionPowerW: resolvedHomeLoadW,
-      todayKwh: Number(params.todayKwh.toFixed(2)),
+      todayKwh: effectiveTodayKwh,
       totalEnergyKwh: Number(params.totalEnergyKwh.toFixed(2)),
       gridVoltageV: Number(params.gridVoltageV.toFixed(1)),
       gridCurrentA: Number(params.gridCurrentA.toFixed(2)),
@@ -2856,13 +3069,14 @@ async function buildFallbackLivePayload(
   stale: boolean,
   configOverride?: PlantConfig
 ): Promise<LiveTelemetryPayload> {
-  const ist = getIstParts();
-  const [config, latestLog, latestReading, todaySummary] = await Promise.all([
-    configOverride
-      ? Promise.resolve(configOverride)
-      : prisma.plantConfig.findUnique({ where: { userId } }).then(
-          (row) => row ?? prisma.plantConfig.create({ data: { userId } })
-        ),
+  const config =
+    configOverride ??
+    (await prisma.plantConfig.findUnique({ where: { userId } }).then(
+      (row) => row ?? prisma.plantConfig.create({ data: { userId } })
+    ));
+  const plantTz = resolvePlantTimezone(config.plantTimezone);
+  const ist = getIstParts(new Date(), plantTz);
+  const [latestLog, latestReading, todaySummary] = await Promise.all([
     prisma.telemetryLog.findFirst({
       where: { userId, dateStr: ist.dateStr },
       orderBy: { minuteKey: "desc" },
@@ -2946,6 +3160,11 @@ async function buildFallbackLivePayload(
     warningV: config.voltageWarning,
     thresholdV: config.voltageThreshold,
     hasData,
+    plantTimezone: plantTz,
+    hasActiveTodayGeneration: Boolean(
+      (todaySummary && todaySummary.peakPowerW > 25) ||
+        (latestLog && latestLog.generationPowerW > 25)
+    ),
   });
 }
 
@@ -2956,9 +3175,13 @@ export async function fetchLiveDeyeTelemetry(
   const cache = getLiveCacheState(userId);
   const nowMs = Date.now();
 
+  const requestedTz = options?.configOverride?.plantTimezone
+    ? resolvePlantTimezone(options.configOverride.plantTimezone)
+    : null;
   if (
     !options?.bypassCache &&
     cache.payload &&
+    (!requestedTz || cache.payload.timezone === requestedTz) &&
     nowMs - cache.fetchedAtMs < LIVE_CACHE_TTL_MS
   ) {
     return { ...cache.payload, cached: true };
@@ -2989,6 +3212,14 @@ export async function fetchLiveDeyeTelemetry(
         );
         const discovered = extractStationAndDevices(stationResp.json);
         if (discovered) {
+          let nextTz = discovered.stationTimezone ?? config.plantTimezone ?? null;
+          if (!nextTz || (discovered.locationLat !== null && discovered.locationLng !== null)) {
+            const lookedUp = await resolveTimezoneFromCoordinates(
+              discovered.locationLat ?? config.latitude,
+              discovered.locationLng ?? config.longitude
+            );
+            if (lookedUp) nextTz = lookedUp;
+          }
           config = await prisma.plantConfig.update({
             where: { userId },
             data: {
@@ -2998,6 +3229,7 @@ export async function fetchLiveDeyeTelemetry(
               plantStartDate: discovered.startDate ?? config.plantStartDate,
               ...(discovered.locationLat !== null ? { latitude: discovered.locationLat } : {}),
               ...(discovered.locationLng !== null ? { longitude: discovered.locationLng } : {}),
+              ...(nextTz ? { plantTimezone: nextTz } : {}),
             },
           });
         }
@@ -3010,9 +3242,10 @@ export async function fetchLiveDeyeTelemetry(
         return fb;
       }
 
+      const plantTz = resolvePlantTimezone(config.plantTimezone);
       const stationIdNum = Number(config.stationId);
       const stationIdPayload = Number.isNaN(stationIdNum) ? config.stationId : stationIdNum;
-      const initialIstDate = getIstParts().dateStr;
+      const initialIstDate = getIstParts(new Date(), plantTz).dateStr;
 
       const fetchPair = async (tok: string) =>
         Promise.all([
@@ -3082,16 +3315,40 @@ export async function fetchLiveDeyeTelemetry(
         }
       );
       const now = new Date();
-      const ist = getIstParts(now);
+      const ist = getIstParts(now, plantTz);
+
+      const hasActiveTodayGen = Boolean(
+        (existingDay && existingDay.peakPowerW > 25) ||
+          live.powerW > 25 ||
+          liveDcInputW > 25
+      );
+      const standbyLive = evaluateMidnightStandbyReset({
+        lastReadingTimestamp: live.timestamp,
+        plantTimezone: plantTz,
+        now,
+        powerW: live.powerW,
+        dcInputW: liveDcInputW,
+        todayKwh: live.dayEnergyKwh,
+        hasActiveTodayGeneration: hasActiveTodayGen,
+      });
+      const effectiveLivePowerW = standbyLive.powerW;
+      const effectiveLiveDayKwh = standbyLive.todayKwh;
 
       // Update TelemetryReading when minute or primary metrics/grid balance change
       const roundedLiveTs = new Date(
         Math.floor(live.timestamp.getTime() / 60_000) * 60_000
       );
-      const writeKey = `${roundedLiveTs.getTime()}_${live.powerW}_${liveDcInputW}_${live.gridVoltageV}_${live.dayEnergyKwh}_${live.exportPowerW}_${live.importPowerW}_${live.consumptionPowerW}`;
+      const writeKey = `${roundedLiveTs.getTime()}_${effectiveLivePowerW}_${liveDcInputW}_${live.gridVoltageV}_${effectiveLiveDayKwh}_${live.exportPowerW}_${live.importPowerW}_${live.consumptionPowerW}_${plantTz}`;
       const dbUpdates: Promise<unknown>[] = [
-        // Record clean 1-minute bucketed snapshot keyed by IST date + HH:mm in parallel with summary updates
-        recordMinuteTelemetryLog(userId, { ...live, dcInputW: liveDcInputW }, ist.dateStr, ist.hour, ist.minute),
+        // Record clean 1-minute bucketed snapshot keyed by plantTimezone date + HH:mm in parallel with summary updates
+        recordMinuteTelemetryLog(
+          userId,
+          { ...live, powerW: effectiveLivePowerW, dayEnergyKwh: effectiveLiveDayKwh, dcInputW: liveDcInputW },
+          ist.dateStr,
+          ist.hour,
+          ist.minute,
+          plantTz
+        ),
       ];
 
       if (cache.lastReadingWriteKey !== writeKey) {
@@ -3134,6 +3391,7 @@ export async function fetchLiveDeyeTelemetry(
             thresholdV: config.voltageThreshold,
             latitude: config.latitude,
             longitude: config.longitude,
+            plantTimezone: plantTz,
             source: "deye",
           })
         );
@@ -3150,7 +3408,7 @@ export async function fetchLiveDeyeTelemetry(
       const liveCounters = extractDailyEnergyCounters({
         devDataArr: devDataArrLive,
         stData: stDataLive,
-        dayEnergyKwh: Math.max(live.dayEnergyKwh, existingDay?.generationKwh ?? 0),
+        dayEnergyKwh: Math.max(effectiveLiveDayKwh, existingDay?.generationKwh ?? 0),
         liveExportPowerW: live.exportPowerW,
         liveImportPowerW: live.importPowerW,
         externalCtInstalled: config.externalCtInstalled,
@@ -3159,19 +3417,20 @@ export async function fetchLiveDeyeTelemetry(
       });
 
       if (
-        !existingDay ||
-        live.dayEnergyKwh > existingDay.generationKwh ||
-        live.powerW > existingDay.peakPowerW ||
-        live.gridVoltageV > existingDay.peakVoltageV ||
-        (liveCounters.hasRealCounters &&
-          (Math.abs(liveCounters.exportKwh - existingDay.exportKwh) >= 0.05 ||
-            Math.abs(liveCounters.importKwh - existingDay.importKwh) >= 0.05)) ||
-        (existingDay.exportKwh === 0 &&
-          existingDay.importKwh > 0 &&
-          live.exportPowerW > 0 &&
-          live.importPowerW === 0)
+        !standbyLive.isNightStandbyNewDay &&
+        (!existingDay ||
+          effectiveLiveDayKwh > existingDay.generationKwh ||
+          effectiveLivePowerW > existingDay.peakPowerW ||
+          live.gridVoltageV > existingDay.peakVoltageV ||
+          (liveCounters.hasRealCounters &&
+            (Math.abs(liveCounters.exportKwh - existingDay.exportKwh) >= 0.05 ||
+              Math.abs(liveCounters.importKwh - existingDay.importKwh) >= 0.05)) ||
+          (existingDay.exportKwh === 0 &&
+            existingDay.importKwh > 0 &&
+            live.exportPowerW > 0 &&
+            live.importPowerW === 0))
       ) {
-        const gen = Math.max(live.dayEnergyKwh, existingDay?.generationKwh ?? 0);
+        const gen = Math.max(effectiveLiveDayKwh, existingDay?.generationKwh ?? 0);
         const exp = liveCounters.exportKwh;
         const imp = liveCounters.importKwh;
         const savings = computeEnergySavingsInr(
@@ -3189,7 +3448,7 @@ export async function fetchLiveDeyeTelemetry(
               exportKwh: exp,
               importKwh: imp,
               consumptionKwh: liveCounters.consumptionKwh,
-              peakPowerW: Math.max(live.powerW, existingDay?.peakPowerW ?? 0),
+              peakPowerW: Math.max(effectiveLivePowerW, existingDay?.peakPowerW ?? 0),
               peakVoltageV: Math.max(live.gridVoltageV, existingDay?.peakVoltageV ?? 0),
               savingsInr: Math.max(savings, existingDay?.savingsInr ?? 0),
             },
@@ -3200,7 +3459,7 @@ export async function fetchLiveDeyeTelemetry(
               exportKwh: exp,
               importKwh: imp,
               consumptionKwh: liveCounters.consumptionKwh,
-              peakPowerW: live.powerW,
+              peakPowerW: effectiveLivePowerW,
               peakVoltageV: live.gridVoltageV,
               savingsInr: savings,
               isCompleted: false,
@@ -3261,6 +3520,8 @@ export async function fetchLiveDeyeTelemetry(
         warningV: config.voltageWarning,
         thresholdV: config.voltageThreshold,
         hasData: true,
+        plantTimezone: plantTz,
+        hasActiveTodayGeneration: hasActiveTodayGen,
       });
 
       cache.fetchedAtMs = Date.now();

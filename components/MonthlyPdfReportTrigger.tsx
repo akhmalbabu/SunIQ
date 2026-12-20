@@ -188,7 +188,7 @@ export function MonthlyPdfReportTrigger({
                     </div>
                   </div>
                   <div className="text-right text-[11px] text-slate-500 tabular-nums">
-                    <div>Generated {report.generatedAtLabel} IST</div>
+                    <div>Generated {report.generatedAtLabel}</div>
                     <div>{report.plant.coordinatesLabel}</div>
                   </div>
                 </div>

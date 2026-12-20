@@ -88,6 +88,9 @@ interface DashboardSnapshot {
     selectedDateLabel: string;
     plantStartDate: string | null;
     totalSyncedDays: number;
+    timezone?: string;
+    tzAbbr?: string;
+    localTime?: string;
   };
   config: {
     plantName: string;
@@ -95,6 +98,7 @@ interface DashboardSnapshot {
     deyeConnected: boolean;
     latitude?: number;
     longitude?: number;
+    plantTimezone?: string;
     panelLayoutConfig?: PanelLayoutPreferences;
     efficiencyCalFactor: number;
     voltageWarning: number;
@@ -231,15 +235,22 @@ export default function OverviewClient() {
   const [rawOpen, setRawOpen] = useState(false);
   const [showShadowProfile, setShowShadowProfile] = useState(false);
 
+  const activePlantTz =
+    data?.config?.plantTimezone ??
+    data?.navigation?.timezone ??
+    initialCachedSnapshot?.config?.plantTimezone ??
+    initialCachedSnapshot?.navigation?.timezone ??
+    undefined;
+
   // Shared state synchronizing top seamless 3D hero with bottom collapsible 3D Settings card
-  const [liveIst, setLiveIst] = useState(() => getIstParts());
+  const [liveIst, setLiveIst] = useState(() => getIstParts(new Date(), activePlantTz));
   const [simMode, setSimMode] = useState(false);
   const [simMinute, setSimMinute] = useState(() => {
-    const p = getIstParts();
+    const p = getIstParts(new Date(), activePlantTz);
     return p.hour * 60 + p.minute;
   });
   const [simDoy, setSimDoy] = useState(() =>
-    dateStrToDayOfYear(getIstParts().dateStr)
+    dateStrToDayOfYear(getIstParts(new Date(), activePlantTz).dateStr)
   );
   const [panelPrefs, setPanelPrefs] = useState<PanelLayoutPreferences>(() => {
     if (initialCachedSnapshot?.config?.panelLayoutConfig) {
@@ -261,11 +272,11 @@ export default function OverviewClient() {
 
   useEffect(() => {
     if (simMode) return;
-    const tick = () => setLiveIst(getIstParts());
+    const tick = () => setLiveIst(getIstParts(new Date(), activePlantTz));
     tick();
     const timer = window.setInterval(tick, 30_000);
     return () => window.clearInterval(timer);
-  }, [simMode]);
+  }, [simMode, activePlantTz]);
 
   const persistPanelLayoutToServer = useCallback(
     async (prefsToSave: PanelLayoutPreferences, rev: number) => {
@@ -420,12 +431,12 @@ export default function OverviewClient() {
   }, []);
 
   const handleReset3DLive = useCallback(() => {
-    const now = getIstParts();
+    const now = getIstParts(new Date(), activePlantTz);
     setLiveIst(now);
     setSimMinute(now.hour * 60 + now.minute);
     setSimDoy(dateStrToDayOfYear(now.dateStr));
     setSimMode(false);
-  }, []);
+  }, [activePlantTz]);
 
   const fetchDashboard = useCallback(
     async (opts?: { targetDate?: string | null; forceRefresh?: boolean; isDateSwitch?: boolean }) => {
@@ -502,7 +513,7 @@ export default function OverviewClient() {
     const { currentHourSlot, startHour, endHour, hasCurrentHourReport } =
       data.hourlyAiStatus;
 
-    const nowIst = getIstParts();
+    const nowIst = getIstParts(new Date(), activePlantTz);
     if (
       nowIst.dateStr !== data.navigation.todayDate ||
       nowIst.hour !== currentHourSlot
@@ -729,6 +740,7 @@ export default function OverviewClient() {
       {data.panelCleaning && (
         <PanelCleaningPill
           status={data.panelCleaning}
+          plantTimezone={activePlantTz}
           onCleaned={() => void fetchDashboard({ forceRefresh: true })}
         />
       )}
@@ -761,6 +773,7 @@ export default function OverviewClient() {
         sunriseIso={data.weather?.todaySunWindow?.sunriseIso}
         sunsetIso={data.weather?.todaySunWindow?.sunsetIso}
         hourlyWeather={data.weather?.todayHourly}
+        plantTimezone={activePlantTz}
         liveIst={liveIst}
         simMode={simMode}
         simMinute={simMinute}
@@ -986,6 +999,7 @@ export default function OverviewClient() {
         todayHourly={data.weather?.todayHourly ?? []}
         sunWindow={data.weather?.todaySunWindow}
         livePowerW={row1.livePowerW}
+        plantTimezone={activePlantTz}
       />
 
       {/* 3. Multi-Period Analysis Section */}
@@ -1120,6 +1134,7 @@ export default function OverviewClient() {
           latitude: coords.latitude,
           longitude: coords.longitude,
           dateStr: activeDateStr,
+          plantTimezone: activePlantTz,
         });
         const minScrubMin = sunWin.startHour * 60;
         const maxScrubMin = Math.min(1435, sunWin.endHour * 60);
@@ -1131,6 +1146,7 @@ export default function OverviewClient() {
           longitude: coords.longitude,
           dateStr: activeDateStr,
           minuteOfDay: activeMinute,
+          plantTimezone: activePlantTz,
         });
 
         return (

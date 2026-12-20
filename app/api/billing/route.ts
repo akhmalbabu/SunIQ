@@ -14,6 +14,7 @@ import {
   getIstParts,
   shiftIstDate,
 } from "@/lib/time";
+import { resolvePlantTimezone } from "@/lib/timezone";
 
 const BG_STALE_MS = 3 * 60 * 1000;
 
@@ -33,10 +34,13 @@ export async function GET(request: NextRequest) {
       : 0;
 
     const config = auth.config;
-    const todayIst = getIstParts().dateStr;
+    const plantTz = resolvePlantTimezone(config.plantTimezone);
+    const todayIst = getIstParts(new Date(), plantTz).dateStr;
     const cycleWindow = getBillingCycleWindowByOffset(
       config.billingResetDay,
-      cycleOffset
+      cycleOffset,
+      new Date(),
+      plantTz
     );
 
     const [
@@ -232,7 +236,7 @@ export async function GET(request: NextRequest) {
               ksebExportKwh: calibration.ksebExportKwh,
               carriedForwardKwh: calibration.carriedForwardKwh,
               note: calibration.note ?? "",
-              calibratedAtLabel: formatIstDateTime12h(calibration.calibratedAt),
+              calibratedAtLabel: formatIstDateTime12h(calibration.calibratedAt, plantTz),
             }
           : null,
         cycleDays: cycleDays.map((d) => ({

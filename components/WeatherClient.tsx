@@ -115,6 +115,7 @@ interface WeatherApiResponse {
       panelAzimuth: number;
     };
     efficiencyCalFactor: number;
+    timezone?: string;
     todaySunWindow?: {
       startHour: number;
       endHour: number;
@@ -354,7 +355,8 @@ export default function WeatherAndAiPage() {
 
   const astroFallbackWin = computeSunriseSunsetForDate({
     ...resolvePlantCoordinates(weather.location.latitude, weather.location.longitude),
-    dateStr: activeDate || todayDate || getIstParts().dateStr,
+    dateStr: activeDate || todayDate || getIstParts(new Date(), weather.timezone).dateStr,
+    plantTimezone: weather.timezone,
   });
   const activeStartHour =
     activeSummary?.startHour ??
@@ -477,6 +479,7 @@ export default function WeatherAndAiPage() {
       {data.panelCleaning && (
         <PanelCleaningPill
           status={data.panelCleaning}
+          plantTimezone={weather.timezone}
           onCleaned={() => void loadWeather({ date: selectedDate, force: true })}
         />
       )}
@@ -734,6 +737,7 @@ export default function WeatherAndAiPage() {
         todayHourly={weather.todayHourly}
         sunWindow={weather.todaySunWindow}
         livePowerW={liveOverlay ? liveOverlay.metrics.generationPowerW : 0}
+        plantTimezone={weather.timezone}
       />
 
       {/* Built-in Smart AI Advisor */}

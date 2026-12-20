@@ -62,6 +62,7 @@ export function PlantOnboardingScreen({
         body: JSON.stringify({
           plantName: plantName.trim() || `${firstWord} Solar`,
           capacityKw: Number(capacityKw) || 5.0,
+          plantTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
           deyeBaseUrl: "https://india-developer.deyecloud.com/v1.0",
           deyeAppId: deyeAppId.trim(),
           deyeAppSecret: deyeAppSecret.trim(),

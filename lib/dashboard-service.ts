@@ -37,6 +37,12 @@ import {
   getIstParts,
   shiftIstDate,
 } from "./time";
+import {
+  formatPlantIso,
+  getTimezoneShortLabel,
+  resolvePlantTimezone,
+} from "./timezone";
+import { computeUnifiedSolarMetrics } from "./solarCalculations";
 
 function synthesizeAstronomicalWattsForMinute(params: {
   dayPredictedKwh: number;
@@ -47,6 +53,7 @@ function synthesizeAstronomicalWattsForMinute(params: {
   minute: number;
   sunriseMinute: number;
   sunsetMinute: number;
+  plantTimezone?: string | null;
 }): number {
   const m = params.hour24 * 60 + params.minute;
   if (
@@ -61,6 +68,7 @@ function synthesizeAstronomicalWattsForMinute(params: {
     longitude: params.longitude,
     dateStr: params.dateStr,
     minuteOfDay: m,
+    plantTimezone: params.plantTimezone,
   });
   if (pos.elevationDeg <= 0.5) return 0;
   const weight = Math.pow(Math.sin((pos.elevationDeg * Math.PI) / 180), 1.3);
@@ -133,7 +141,9 @@ export async function getCompleteDashboardSnapshot(options: {
     (await prisma.plantConfig.findUnique({ where: { userId } })) ??
     (await prisma.plantConfig.create({ data: { userId } }));
 
-  const ist = getIstParts();
+  const now = new Date();
+  const plantTz = resolvePlantTimezone(config.plantTimezone);
+  const ist = getIstParts(now, plantTz);
   const todayIst = ist.dateStr;
 
   const requestedDate =
@@ -146,16 +156,26 @@ export async function getCompleteDashboardSnapshot(options: {
   const selectedYearPrefix = requestedDate.slice(0, 4); // YYYY
 
   const { startUtc: selectedStartUtc, endUtc: selectedEndUtc } =
-    getIstDayBounds(requestedDate);
-  const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(todayIst);
-  const cycleWindow = getBillingCycleWindow(config.billingResetDay);
+    getIstDayBounds(requestedDate, plantTz);
+  const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(
+    todayIst,
+    plantTz
+  );
+  const cycleWindow = getBillingCycleWindow(
+    config.billingResetDay,
+    now,
+    plantTz
+  );
 
   const monthStartStr = `${selectedMonthPrefix}-01`;
   const analyticsRangeStartStr =
     monthStartStr < shiftIstDate(todayIst, -14)
       ? monthStartStr
       : shiftIstDate(todayIst, -14);
-  const { startUtc: analyticsStartUtc } = getIstDayBounds(analyticsRangeStartStr);
+  const { startUtc: analyticsStartUtc } = getIstDayBounds(
+    analyticsRangeStartStr,
+    plantTz
+  );
 
   // Execute all dashboard & weather DB reads in a single parallel batch
   const [
@@ -373,7 +393,7 @@ export async function getCompleteDashboardSnapshot(options: {
     (!latestReading ||
       latestTodayLog!.timestamp.getTime() >= latestReading.timestamp.getTime());
   const hasLiveReading = Boolean(latestReading || latestTodayLog);
-  const livePowerW = useFreshLog
+  const rawLivePowerW = useFreshLog
     ? latestTodayLog!.generationPowerW
     : latestReading?.powerW ?? 0;
   const liveGridVoltageV = hasLiveReading
@@ -417,7 +437,49 @@ export async function getCompleteDashboardSnapshot(options: {
         )
       )
     : 0;
-  const liveEfficiencyPct = computeDcToAcEfficiencyPct(livePowerW, liveDcInputW);
+
+  // Single Source of Truth for live power, energy, voltage/current, status & midnight standby reset
+  const liveReadingTs = useFreshLog
+    ? latestTodayLog!.timestamp
+    : latestReading?.timestamp ?? null;
+  const hasActiveTodayGen = Boolean(
+    todayReadings.some((r) => r.powerW > 25) ||
+      todayLogs.some((l) => l.generationPowerW > 25) ||
+      rawLivePowerW > 25 ||
+      liveDcInputW > 25
+  );
+  const rawTodayKwh = isToday
+    ? Math.max(
+        selectedDaySummary?.generationKwh ?? 0,
+        useFreshLog ? latestTodayLog!.todayKwh : latestReading?.dayEnergyKwh ?? 0
+      )
+    : 0;
+  const unifiedToday = computeUnifiedSolarMetrics({
+    plantTimezone: plantTz,
+    now,
+    lastReadingTimestamp: liveReadingTs,
+    powerW: rawLivePowerW,
+    dcInputW: liveDcInputW,
+    todayKwh: rawTodayKwh,
+    targetKwh: weather.todayPredictedKwh,
+    gridVoltageV: liveGridVoltageV,
+    acVoltageV: liveAcVoltageV,
+    acCurrentA: liveAcCurrentA,
+    gridCurrentA: liveGridCurrentA,
+    pvVoltageV: liveDcVoltageV,
+    pvCurrentA: liveDcCurrentA,
+    externalCtInstalled: config.externalCtInstalled,
+    voltageThreshold: config.voltageThreshold,
+    sunriseMinute: weather.todaySunWindow?.sunriseMinute,
+    sunsetMinute: weather.todaySunWindow?.sunsetMinute,
+    hasActiveTodayGeneration: hasActiveTodayGen,
+    deyeConnected: Boolean(config.deyeAccessToken && config.stationId),
+    isOk: hasLiveReading,
+    isStale: false,
+    hasData: hasLiveReading,
+  });
+  const livePowerW = unifiedToday.powerW;
+  const liveEfficiencyPct = computeDcToAcEfficiencyPct(livePowerW, unifiedToday.dcInputW);
 
   const todayPeakDcV = Math.max(
     ...todayReadings.map((r) => r.dcVoltageV),
@@ -447,12 +509,9 @@ export async function getCompleteDashboardSnapshot(options: {
     ...selectedLogs.map((l) => l.todayKwh),
     0
   );
-  const dayEnergyKwh = Number(
-    Math.max(
-      selectedDaySummary?.generationKwh ?? 0,
-      isToday ? (useFreshLog ? latestTodayLog!.todayKwh : latestReading?.dayEnergyKwh ?? 0) : selectedDayReadingKwh
-    ).toFixed(2)
-  );
+  const dayEnergyKwh = isToday
+    ? unifiedToday.todayKwh
+    : Number(Math.max(selectedDaySummary?.generationKwh ?? 0, selectedDayReadingKwh).toFixed(2));
   const selectedDayPeakPowerW = Math.max(
     ...selectedReadings.map((r) => r.powerW),
     ...selectedLogs.map((l) => l.generationPowerW),
@@ -580,6 +639,7 @@ export async function getCompleteDashboardSnapshot(options: {
         latitude: coords.latitude,
         longitude: coords.longitude,
         dateStr: requestedDate,
+        plantTimezone: plantTz,
       });
 
   const chartSeries = buildCombinedIntradaySeries({
@@ -596,12 +656,14 @@ export async function getCompleteDashboardSnapshot(options: {
         minute: min,
         sunriseMinute: selectedSunBounds.sunriseMinute,
         sunsetMinute: selectedSunBounds.sunsetMinute,
+        plantTimezone: plantTz,
       }),
     voltageThresholdV: config.voltageThreshold,
     officialDayKwh: dayEnergyKwh > 0 ? dayEnergyKwh : undefined,
     capacityKw: config.capacityKw,
     startHour: selectedSunBounds.startHour,
     endHour: selectedSunBounds.endHour,
+    plantTimezone: plantTz,
   });
 
   // KSEB 3rd-of-month billing + ROI (always current cycle & lifetime)
@@ -654,12 +716,21 @@ export async function getCompleteDashboardSnapshot(options: {
     hasCalibration: Boolean(calibration),
     hasExternalCt: config.externalCtInstalled,
     billingResetDay: config.billingResetDay,
+    cycleWindow: {
+      ...cycleWindow,
+      cycleOffset: 0,
+      isCurrentCycle: true,
+      effectiveEndDate:
+        cycleWindow.todayIst < cycleWindow.cycleEnd
+          ? cycleWindow.todayIst
+          : cycleWindow.cycleEnd,
+    },
     calibrationNote: calibration?.note ?? null,
     calibratedAt: calibration?.calibratedAt ?? null,
   });
 
   // Over-voltage diagnostics (both Today/7d summary and Selected Date diagnostics)
-  const todayStartIso = getIstDayBounds(todayIst).startUtc.getTime();
+  const todayStartIso = getIstDayBounds(todayIst, plantTz).startUtc.getTime();
   const selectedStartMs = selectedStartUtc.getTime();
   const selectedEndMs = selectedEndUtc.getTime();
   const sevenDaysAgoMs = Date.now() - 7 * 86_400_000;
@@ -730,6 +801,7 @@ export async function getCompleteDashboardSnapshot(options: {
     readings: analyticsReadings.filter((r) => r.timestamp.getTime() >= fourteenDaysAgoMs),
     logs: analyticsLogs.filter((l) => l.dateStr >= fourteenDaysAgoDate),
     hourlyByDateMap: weather.hourlyByDateMap,
+    plantTimezone: plantTz,
   });
 
   // 4. Monthly KSEB Grid Outage & Over-Voltage (>253V) Loss Tracker + 24-Hour Heatmap
@@ -752,6 +824,7 @@ export async function getCompleteDashboardSnapshot(options: {
     logs: analyticsLogs,
     persistedEvents: allRecentVoltageEvents,
     hourlyByDateMap: weather.hourlyByDateMap,
+    plantTimezone: plantTz,
   });
 
   const voltageHeatmap24h = build24HourVoltageHeatmap({
@@ -762,6 +835,7 @@ export async function getCompleteDashboardSnapshot(options: {
       isToday && liveGridVoltageV > 0
         ? { hour: ist.hour, gridVoltageV: liveGridVoltageV }
         : null,
+    plantTimezone: plantTz,
   });
 
   const advisorCards = buildSmartAdvisorCards({
@@ -792,9 +866,6 @@ export async function getCompleteDashboardSnapshot(options: {
     config.voltageWarning,
     config.voltageThreshold
   );
-
-  const isGenerating = livePowerW >= 25;
-  const isDaytime = ist.hour >= 6 && ist.hour < 18;
 
   const liveExportPowerW = Math.max(
     0,
@@ -839,16 +910,43 @@ export async function getCompleteDashboardSnapshot(options: {
     ? latestTodayLog!.timestamp
     : latestReading?.timestamp ?? null;
 
+  const unifiedStatus = computeUnifiedSolarMetrics({
+    plantTimezone: plantTz,
+    now,
+    lastReadingTimestamp: liveTimestamp,
+    powerW: livePowerW,
+    dcInputW: unifiedToday.dcInputW,
+    todayKwh: dayEnergyKwh,
+    targetKwh: weather.todayPredictedKwh,
+    gridVoltageV: liveGridVoltageV,
+    acVoltageV: liveAcVoltageV,
+    acCurrentA: liveAcCurrentA,
+    gridCurrentA: liveGridCurrentA,
+    pvVoltageV: liveDcVoltageV,
+    pvCurrentA: liveDcCurrentA,
+    exportPowerW: resolvedGridPowerW,
+    importPowerW: resolvedImportPowerW,
+    externalCtInstalled: config.externalCtInstalled,
+    voltageThreshold: config.voltageThreshold,
+    sunriseMinute: weather.todaySunWindow?.sunriseMinute,
+    sunsetMinute: weather.todaySunWindow?.sunsetMinute,
+    hasActiveTodayGeneration: hasActiveTodayGen,
+    deyeConnected: Boolean(config.deyeAccessToken && config.stationId),
+    isOk: hasLiveReading,
+    isStale: false,
+    hasData: hasLiveReading,
+  });
+
   return {
     powerFlow: {
       externalCtInstalled: config.externalCtInstalled,
       generationPowerW: Math.round(livePowerW),
-      dcInputW: liveDcInputW,
+      dcInputW: unifiedToday.dcInputW,
       efficiencyPct: liveEfficiencyPct,
       consumptionPowerW: liveConsumptionPowerW,
       exportPowerW: resolvedGridPowerW,
       importPowerW: resolvedImportPowerW,
-      lastUpdated12h: liveTimestamp ? formatIstTime12h(liveTimestamp) : "--:--",
+      lastUpdated12h: liveTimestamp ? formatIstTime12h(liveTimestamp, plantTz) : "--:--",
     },
     environmental: {
       lifetimeTotalKwh: Number(lifetimeAnchorKwh.toFixed(1)),
@@ -863,6 +961,9 @@ export async function getCompleteDashboardSnapshot(options: {
       selectedDateLabel,
       plantStartDate: config.plantStartDate,
       totalSyncedDays: totalSyncedDaysCount,
+      timezone: plantTz,
+      tzAbbr: getTimezoneShortLabel(plantTz, now),
+      localTime: formatPlantIso(now, plantTz),
     },
     config: {
       plantName: config.plantName,
@@ -870,6 +971,7 @@ export async function getCompleteDashboardSnapshot(options: {
       deyeConnected: Boolean(config.deyeAccessToken && config.stationId),
       latitude: config.latitude,
       longitude: config.longitude,
+      plantTimezone: plantTz,
       panelTilt: config.panelTilt,
       panelAzimuth: config.panelAzimuth,
       panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
@@ -893,7 +995,7 @@ export async function getCompleteDashboardSnapshot(options: {
       lifetimeTotalKwh: lifetimeAnchorKwh,
       deyeLastError: config.deyeLastError,
       lastSyncedLabel: config.lastSyncedAt
-        ? formatIstDateTime12h(config.lastSyncedAt)
+        ? formatIstDateTime12h(config.lastSyncedAt, plantTz)
         : "Awaiting Sync",
     },
     unreadAlertCount,
@@ -901,24 +1003,34 @@ export async function getCompleteDashboardSnapshot(options: {
       row1: {
         externalCtInstalled: config.externalCtInstalled,
         livePowerW,
-        dcInputW: liveDcInputW,
+        dcInputW: unifiedToday.dcInputW,
         efficiencyPct: liveEfficiencyPct,
         homeLoadW: liveConsumptionPowerW,
-        liveStatus: isGenerating
-          ? "Generating"
-          : hasLiveReading
-          ? isDaytime
-            ? "Low Light"
-            : "Standby"
-          : "Awaiting Sync",
+        liveStatus: unifiedStatus.status,
         hasLiveReading,
-        isGenerating,
+        isGenerating: unifiedStatus.isGenerating,
         dayEnergyKwh,
         todayPeakPowerW: selectedDayPeakPowerW,
         livePeakPowerW,
         todayPredictedKwh: selectedDayPredictedKwh,
         todayAvgCloudCoverPct: selectedDayAvgCloudPct,
         todayPeakWindow12h: selectedDayPeakWindow12h,
+      },
+      summary: {
+        solarKw: unifiedStatus.solarKw,
+        todayKwh: unifiedStatus.todayKwh,
+        targetKwh: unifiedStatus.targetKwh,
+        acVoltage: unifiedStatus.acVoltage,
+        acCurrent: unifiedStatus.acCurrent,
+        pvVoltage: unifiedStatus.pvVoltage,
+        pvCurrent: unifiedStatus.pvCurrent,
+        voltageLimit: unifiedStatus.voltageLimit,
+        isVoltageAlert: unifiedStatus.isVoltageAlert,
+        status: unifiedStatus.status,
+        solarProgress: unifiedStatus.solarProgress,
+        timezone: unifiedStatus.timezone,
+        localDate: unifiedStatus.localDate,
+        localTime: unifiedStatus.localTime,
       },
       row2: {
         gridVoltageV: liveGridVoltageV,
@@ -961,7 +1073,7 @@ export async function getCompleteDashboardSnapshot(options: {
         gridFrequencyHz: latestReading?.gridFrequencyHz ?? 50.0,
         loggerSignalPct: latestReading?.loggerSignalPct ?? 94,
         lastReadingTime12h: latestReading
-          ? formatIstTime12h(latestReading.timestamp)
+          ? formatIstTime12h(latestReading.timestamp, plantTz)
           : "--:--",
         rawJson: sanitizeRawJson(latestReading?.rawJson),
       },
@@ -995,8 +1107,8 @@ export async function getCompleteDashboardSnapshot(options: {
       selectedDayEvents: selectedDayVoltageEvents.map((e) => ({
         id: e.id,
         timestampIso: e.timestamp.toISOString(),
-        dateStr: getIstParts(e.timestamp).dateStr,
-        timeLabel12h: formatIstDateTime12h(e.timestamp),
+        dateStr: getIstParts(e.timestamp, plantTz).dateStr,
+        timeLabel12h: formatIstDateTime12h(e.timestamp, plantTz),
         peakVoltageV: e.peakVoltageV,
         durationSec: e.durationSec,
         durationLabel:
@@ -1015,8 +1127,8 @@ export async function getCompleteDashboardSnapshot(options: {
       events: allRecentVoltageEvents.map((e) => ({
         id: e.id,
         timestampIso: e.timestamp.toISOString(),
-        dateStr: getIstParts(e.timestamp).dateStr,
-        timeLabel12h: formatIstDateTime12h(e.timestamp),
+        dateStr: getIstParts(e.timestamp, plantTz).dateStr,
+        timeLabel12h: formatIstDateTime12h(e.timestamp, plantTz),
         peakVoltageV: e.peakVoltageV,
         durationSec: e.durationSec,
         durationLabel:

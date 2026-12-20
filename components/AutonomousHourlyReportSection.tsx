@@ -23,6 +23,7 @@ import type { HourlyAiReportDto } from "@/lib/autonomous-hourly-ai";
 interface HourlyReportsResponse {
   dateStr: string;
   todayIst: string;
+  timezone?: string;
   isToday: boolean;
   activeWindow?: {
     startHour: number;
@@ -37,7 +38,7 @@ interface HourlyReportsResponse {
 export function AutonomousHourlyReportSection() {
   const { user } = useAuth();
   const userId = user?.id;
-  const fallbackToday = getIstParts().dateStr;
+  const fallbackToday = getIstParts(new Date(), initialCached?.timezone).dateStr;
   const initialDate =
     getClientCache<string>(userId, "ui:hourly-reports:date") ?? fallbackToday;
   const initialCached = getClientCache<HourlyReportsResponse>(

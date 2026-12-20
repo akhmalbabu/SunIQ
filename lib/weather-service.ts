@@ -8,6 +8,7 @@ import {
   type SunWindowBounds,
 } from "./sun-astronomy";
 import { formatHourMinute12h, formatIstDateFull, formatIstDateShort, getIstParts, shiftIstDate } from "./time";
+import { isValidTimeZone, resolvePlantTimezone } from "./timezone";
 
 export interface WeatherPastCompletedRow {
   date: string;
@@ -17,7 +18,7 @@ export interface WeatherPastCompletedRow {
 const weatherBgRefreshInFlight = new Map<string, Promise<void>>();
 
 export interface HourlySolarWeather {
-  timeIso: string; // YYYY-MM-DDTHH:00 (IST)
+  timeIso: string; // YYYY-MM-DDTHH:00 (plant local timezone)
   dateStr: string;
   hour: number;
   timeLabel12h: string;
@@ -81,6 +82,7 @@ export interface WeatherForecastPayload {
     panelAzimuth: number;
   };
   efficiencyCalFactor: number;
+  timezone: string;
   todayDate: string;
   todaySunWindow: SunWindowBounds;
   todayPredictedKwh: number;
@@ -122,6 +124,7 @@ function computeWeatherSolarPowerW(params: {
   precipitationMm: number;
   tempC: number;
   capacityKw: number;
+  plantTimezone?: string | null;
 }): number {
   const { hour, sunWindow } = params;
   // Strictly 0 W outside [sunrise, sunset]
@@ -159,6 +162,7 @@ function computeWeatherSolarPowerW(params: {
       longitude: params.longitude,
       dateStr: params.dateStr,
       minuteOfDay: midMinute,
+      plantTimezone: params.plantTimezone,
     });
     if (astro.elevationDeg <= 1) return 0;
     const clearSkyIrradiance =
@@ -226,6 +230,8 @@ function buildDynamicPeakInfo(dayHours: HourlySolarWeather[]): {
 }
 
 interface OpenMeteoRaw {
+  timezone?: string;
+  utc_offset_seconds?: number;
   hourly: {
     time: string[];
     temperature_2m: Array<number | null>;
@@ -254,7 +260,8 @@ function buildFallbackOpenMeteo(
   panelTilt: number,
   panelAzimuth: number,
   latitude = 11.0,
-  longitude = 75.9
+  longitude = 75.9,
+  plantTimezone?: string | null
 ): OpenMeteoRaw {
   const hourlyTime: string[] = [];
   const tempArr: number[] = [];
@@ -280,7 +287,12 @@ function buildFallbackOpenMeteo(
 
   for (let dayOffset = -7; dayOffset <= 6; dayOffset++) {
     const dateStr = shiftIstDate(todayIst, dayOffset);
-    const sunWin = computeSunriseSunsetForDate({ latitude, longitude, dateStr });
+    const sunWin = computeSunriseSunsetForDate({
+      latitude,
+      longitude,
+      dateStr,
+      plantTimezone,
+    });
     const seed = dateStr.split("").reduce((acc, ch) => acc + ch.charCodeAt(0) * 17, 0) + dayOffset;
     const dayCloudBase = [14, 22, 18, 48, 28, 12, 19, 16, 24, 56, 32, 15, 20, 14][(dayOffset + 7) % 14];
     const dayCode = dayCloudBase > 45 ? 3 : dayCloudBase > 25 ? 2 : dayCloudBase > 16 ? 1 : 0;
@@ -307,6 +319,7 @@ function buildFallbackOpenMeteo(
         longitude,
         dateStr,
         minuteOfDay: h * 60 + 30,
+        plantTimezone,
       });
       const inDaylight = h >= sunWin.startHour && h <= sunWin.endHour && pos.elevationDeg > 0.5;
       const clearGhi = inDaylight
@@ -332,6 +345,7 @@ function buildFallbackOpenMeteo(
   }
 
   return {
+    timezone: resolvePlantTimezone(plantTimezone),
     hourly: {
       time: hourlyTime,
       temperature_2m: tempArr,
@@ -364,22 +378,25 @@ function getDayLabel(dateStr: string, todayIst: string): string {
   return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][dt.getUTCDay()];
 }
 
-function getWeatherCacheKey(config: PlantConfig, todayIst: string): string {
+function getWeatherCacheKey(config: PlantConfig, todayLocal: string): string {
   const coords = resolvePlantCoordinates(config.latitude, config.longitude);
-  return `${coords.latitude.toFixed(4)}:${coords.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:${todayIst}:v5`;
+  const tz = resolvePlantTimezone(config.plantTimezone);
+  return `${coords.latitude.toFixed(4)}:${coords.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:${tz}:${todayLocal}:v6`;
 }
 
 function getWeatherGeoPrefix(config: PlantConfig): string {
   const coords = resolvePlantCoordinates(config.latitude, config.longitude);
-  return `${coords.latitude.toFixed(4)}:${coords.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:`;
+  const tz = resolvePlantTimezone(config.plantTimezone);
+  return `${coords.latitude.toFixed(4)}:${coords.longitude.toFixed(4)}:${config.panelTilt.toFixed(1)}:${config.panelAzimuth.toFixed(1)}:${tz}:`;
 }
 
 export function isWeatherCacheStale(
   cached: { cacheKey: string; fetchedAt: Date } | null | undefined,
   config: PlantConfig
 ): boolean {
-  const todayIst = getIstParts().dateStr;
-  const cacheKey = getWeatherCacheKey(config, todayIst);
+  const tz = resolvePlantTimezone(config.plantTimezone);
+  const todayLocal = getIstParts(new Date(), tz).dateStr;
+  const cacheKey = getWeatherCacheKey(config, todayLocal);
   if (!cached) return true;
   return (
     cached.cacheKey !== cacheKey ||
@@ -424,26 +441,43 @@ export async function refreshWeatherCacheInBackground(
 
   const job = (async () => {
     try {
-      const todayIst = getIstParts().dateStr;
-      const cacheKey = getWeatherCacheKey(config, todayIst);
       const raw = await fetchOpenMeteoForecastRaw(config);
       if (!raw) return;
 
+      const resolvedTz = isValidTimeZone(raw.timezone)
+        ? raw.timezone.trim()
+        : resolvePlantTimezone(config.plantTimezone);
+      const todayLocal = getIstParts(new Date(), resolvedTz).dateStr;
+      const cacheKey = getWeatherCacheKey(
+        { ...config, plantTimezone: resolvedTz },
+        todayLocal
+      );
+
       const now = new Date();
-      await prisma.weatherCache.upsert({
-        where: { userId: config.userId },
-        update: {
-          cacheKey,
-          payloadJson: JSON.stringify({ raw, isFallback: false }),
-          fetchedAt: now,
-        },
-        create: {
-          userId: config.userId,
-          cacheKey,
-          payloadJson: JSON.stringify({ raw, isFallback: false }),
-          fetchedAt: now,
-        },
-      });
+      await Promise.all([
+        prisma.weatherCache.upsert({
+          where: { userId: config.userId },
+          update: {
+            cacheKey,
+            payloadJson: JSON.stringify({ raw, isFallback: false }),
+            fetchedAt: now,
+          },
+          create: {
+            userId: config.userId,
+            cacheKey,
+            payloadJson: JSON.stringify({ raw, isFallback: false }),
+            fetchedAt: now,
+          },
+        }),
+        resolvedTz !== config.plantTimezone
+          ? prisma.plantConfig
+              .update({
+                where: { userId: config.userId },
+                data: { plantTimezone: resolvedTz },
+              })
+              .catch(() => undefined)
+          : Promise.resolve(),
+      ]);
     } catch {
       // ignore background weather refresh failure
     } finally {
@@ -470,9 +504,16 @@ export async function getWeatherAndSolarForecast(options: {
     (await prisma.plantConfig.create({ data: { userId } }));
 
   const plantCoords = resolvePlantCoordinates(config.latitude, config.longitude);
-  const todayIst = getIstParts().dateStr;
-  const cacheKey = getWeatherCacheKey(config, todayIst);
-  const geoPrefix = getWeatherGeoPrefix(config);
+  let effectiveTimezone = resolvePlantTimezone(config.plantTimezone);
+  let todayIst = getIstParts(new Date(), effectiveTimezone).dateStr;
+  let cacheKey = getWeatherCacheKey(
+    { ...config, plantTimezone: effectiveTimezone },
+    todayIst
+  );
+  const geoPrefix = getWeatherGeoPrefix({
+    ...config,
+    plantTimezone: effectiveTimezone,
+  });
 
   const [cachedRow, pastCompleted] = await Promise.all([
     options.weatherCacheOverride !== undefined
@@ -551,10 +592,29 @@ export async function getWeatherAndSolarForecast(options: {
         config.panelTilt,
         config.panelAzimuth,
         plantCoords.latitude,
-        plantCoords.longitude
+        plantCoords.longitude,
+        effectiveTimezone
       );
       isFallback = true;
       fetchedAt = new Date().toISOString();
+    }
+
+    if (!isFallback && isValidTimeZone(raw.timezone)) {
+      const apiTz = raw.timezone.trim();
+      if (apiTz !== effectiveTimezone || config.plantTimezone !== apiTz) {
+        effectiveTimezone = apiTz;
+        todayIst = getIstParts(new Date(), effectiveTimezone).dateStr;
+        cacheKey = getWeatherCacheKey(
+          { ...config, plantTimezone: effectiveTimezone },
+          todayIst
+        );
+        pendingWrites.push(
+          prisma.plantConfig.update({
+            where: { userId },
+            data: { plantTimezone: effectiveTimezone },
+          })
+        );
+      }
     }
 
     pendingWrites.push(
@@ -573,6 +633,20 @@ export async function getWeatherAndSolarForecast(options: {
         },
       })
     );
+  } else if (isValidTimeZone(raw.timezone)) {
+    const apiTz = raw.timezone.trim();
+    if (apiTz !== effectiveTimezone || (!isFallback && config.plantTimezone !== apiTz)) {
+      effectiveTimezone = apiTz;
+      todayIst = getIstParts(new Date(), effectiveTimezone).dateStr;
+      if (!isFallback && config.plantTimezone !== apiTz) {
+        pendingWrites.push(
+          prisma.plantConfig.update({
+            where: { userId },
+            data: { plantTimezone: effectiveTimezone },
+          })
+        );
+      }
+    }
   }
 
   // Build sun windows per day from live Weather sunrise/sunset (astronomical fallback)
@@ -588,6 +662,7 @@ export async function getWeatherAndSolarForecast(options: {
         latitude: plantCoords.latitude,
         longitude: plantCoords.longitude,
         dateStr: d,
+        plantTimezone: effectiveTimezone,
       })
     );
   }
@@ -598,6 +673,7 @@ export async function getWeatherAndSolarForecast(options: {
       latitude: plantCoords.latitude,
       longitude: plantCoords.longitude,
       dateStr: d,
+      plantTimezone: effectiveTimezone,
     });
     sunWindowByDate.set(d, computed);
     return computed;
@@ -631,6 +707,7 @@ export async function getWeatherAndSolarForecast(options: {
       precipitationMm: precip,
       tempC: temp,
       capacityKw: config.capacityKw,
+      plantTimezone: effectiveTimezone,
     });
     uncalibratedByDate.set(dateStr, (uncalibratedByDate.get(dateStr) ?? 0) + uncalW / 1000);
   }
@@ -704,6 +781,7 @@ export async function getWeatherAndSolarForecast(options: {
       precipitationMm: precip,
       tempC: temp,
       capacityKw: config.capacityKw,
+      plantTimezone: effectiveTimezone,
     });
     const predW = Math.min(config.capacityKw * 1000, Math.round(uncalW * calFactor));
 
@@ -824,8 +902,8 @@ export async function getWeatherAndSolarForecast(options: {
   const lastSignificantRainDate =
     sigRainDays.length > 0 ? sigRainDays[sigRainDays.length - 1].date : null;
 
-  // Live thunderstorm & lightning surge risk (current hour + next 2 hours)
-  const nowIst = getIstParts();
+  // Live thunderstorm & lightning surge risk (current hour + next 2 hours in plantTimezone)
+  const nowIst = getIstParts(new Date(), effectiveTimezone);
   const nextHoursSlots: Array<{ dateStr: string; hour: number }> = [0, 1, 2].map((offset) => {
     const hTotal = nowIst.hour + offset;
     if (hTotal < 24) {
@@ -900,6 +978,7 @@ export async function getWeatherAndSolarForecast(options: {
       panelAzimuth: config.panelAzimuth,
     },
     efficiencyCalFactor: calFactor,
+    timezone: effectiveTimezone,
     todayDate: todayIst,
     todaySunWindow,
     todayPredictedKwh: todayCard?.predictedKwh ?? 0,
@@ -980,11 +1059,19 @@ function buildArchiveOrSyntheticDateHours(
   panelTilt: number,
   panelAzimuth: number,
   latitude: number,
-  longitude: number
+  longitude: number,
+  plantTimezone?: string | null
 ): { hours: HourlySolarWeather[]; summary: DailySolarForecast } {
   const safeRaw = raw?.hourly?.time?.length
     ? raw
-    : buildFallbackOpenMeteo(dateStr, panelTilt, panelAzimuth, latitude, longitude);
+    : buildFallbackOpenMeteo(
+        dateStr,
+        panelTilt,
+        panelAzimuth,
+        latitude,
+        longitude,
+        plantTimezone
+      );
 
   const sunWin = resolveSunWindow({
     sunriseIso: safeRaw.daily?.sunrise?.[0],
@@ -992,6 +1079,7 @@ function buildArchiveOrSyntheticDateHours(
     latitude,
     longitude,
     dateStr,
+    plantTimezone,
   });
 
   const hours: HourlySolarWeather[] = [];
@@ -1022,6 +1110,7 @@ function buildArchiveOrSyntheticDateHours(
       precipitationMm: precip,
       tempC: temp,
       capacityKw,
+      plantTimezone,
     });
     const predW = Math.min(capacityKw * 1000, Math.round(uncalW * calFactor));
 
@@ -1210,7 +1299,8 @@ export async function getHourlyWeatherForDate(
     config.panelTilt,
     config.panelAzimuth,
     plantCoords.latitude,
-    plantCoords.longitude
+    plantCoords.longitude,
+    weather.timezone
   );
 
   return {

@@ -15,6 +15,7 @@ import {
   getIstDayBounds,
   getIstParts,
 } from "./time";
+import { resolvePlantTimezone } from "./timezone";
 
 export type AnalysisMode = "day" | "month" | "year" | "lifetime";
 
@@ -72,7 +73,8 @@ export async function getAnalysisSnapshot(
     (await prisma.plantConfig.findUnique({ where: { userId } })) ??
     (await prisma.plantConfig.create({ data: { userId } }));
 
-  const todayIst = getIstParts().dateStr;
+  const plantTz = resolvePlantTimezone(config.plantTimezone);
+  const todayIst = getIstParts(new Date(), plantTz).dateStr;
   const currentYm = todayIst.slice(0, 7);
   const currentYear = todayIst.slice(0, 4);
   const startDate = config.plantStartDate ?? `${currentYear}-01-01`;
@@ -85,7 +87,7 @@ export async function getAnalysisSnapshot(
         ? target
         : todayIst;
     const isToday = dayKey === todayIst;
-    const { startUtc, endUtc } = getIstDayBounds(dayKey);
+    const { startUtc, endUtc } = getIstDayBounds(dayKey, plantTz);
 
     const [initialReadings, logs, daySummary] = await Promise.all([
       prisma.telemetryReading.findMany({
@@ -122,7 +124,7 @@ export async function getAnalysisSnapshot(
     const impKwh = Number((daySummary?.importKwh ?? 0).toFixed(2));
 
     const mergedMinutes = calibrateIntradayActualMap(
-      mergeActualMinuteMap(readings, logs),
+      mergeActualMinuteMap(readings, logs, plantTz),
       genKwh > 0 ? genKwh : undefined,
       config.capacityKw
     );
@@ -146,6 +148,7 @@ export async function getAnalysisSnapshot(
       latitude: coords.latitude,
       longitude: coords.longitude,
       dateStr: dayKey,
+      plantTimezone: plantTz,
     });
     const chartStartMin = Math.floor((sunWin.startHour * 60) / 30) * 30;
     const chartEndMin = Math.min(23 * 60 + 30, Math.ceil((sunWin.endHour * 60) / 30) * 30);

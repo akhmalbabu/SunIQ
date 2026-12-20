@@ -24,7 +24,7 @@ function parseMinuteKey(minuteKey: string): number {
 
 /**
  * Merges coarse 5-min Deye history (`TelemetryReading`) with high-resolution
- * 1-minute snapshots (`TelemetryLog`) in chronological IST `HH:mm` order,
+ * 1-minute snapshots (`TelemetryLog`) in chronological plant-local `HH:mm` order,
  * preferring 1-minute `TelemetryLog` entries whenever present.
  */
 export function mergeActualMinuteMap(
@@ -35,12 +35,13 @@ export function mergeActualMinuteMap(
   logs: Pick<
     TelemetryLog,
     "minuteKey" | "generationPowerW" | "gridVoltageV" | "gridPowerW" | "purchasePowerW"
-  >[]
+  >[],
+  plantTimezone?: string | null
 ): Map<string, MergedMinuteTelemetry> {
   const map = new Map<string, MergedMinuteTelemetry>();
 
   for (const r of readings) {
-    const p = getIstParts(r.timestamp);
+    const p = getIstParts(r.timestamp, plantTimezone);
     const minuteKey = `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`;
     map.set(minuteKey, {
       minuteKey,
@@ -184,15 +185,17 @@ export function buildCombinedIntradaySeries(params: {
   capacityKw?: number | null;
   startHour?: number;
   endHour?: number;
+  plantTimezone?: string | null;
 }) {
   const actualMap = calibrateIntradayActualMap(
-    mergeActualMinuteMap(params.readings, params.logs),
+    mergeActualMinuteMap(params.readings, params.logs, params.plantTimezone),
     params.officialDayKwh,
     params.capacityKw
   );
   const fallbackSunWin = computeSunriseSunsetForDate({
     ...resolvePlantCoordinates(null, null),
-    dateStr: getIstParts().dateStr,
+    dateStr: getIstParts(new Date(), params.plantTimezone).dateStr,
+    plantTimezone: params.plantTimezone,
   });
   const minHour =
     params.startHour ??
@@ -258,10 +261,12 @@ export function buildWeatherMergedCurve(params: {
   capacityKw?: number | null;
   startHour?: number;
   endHour?: number;
+  plantTimezone?: string | null;
 }): WeatherCurvePoint[] {
   const fallbackSunWin = computeSunriseSunsetForDate({
     ...resolvePlantCoordinates(null, null),
-    dateStr: getIstParts().dateStr,
+    dateStr: getIstParts(new Date(), params.plantTimezone).dateStr,
+    plantTimezone: params.plantTimezone,
   });
   const minHour =
     params.startHour ??
@@ -291,7 +296,7 @@ export function buildWeatherMergedCurve(params: {
   }
 
   const actualMap = calibrateIntradayActualMap(
-    mergeActualMinuteMap(params.readings, params.logs),
+    mergeActualMinuteMap(params.readings, params.logs, params.plantTimezone),
     params.officialDayKwh,
     params.capacityKw
   );

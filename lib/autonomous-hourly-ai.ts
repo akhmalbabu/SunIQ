@@ -11,6 +11,7 @@ import {
   makeIstDate,
   shiftIstDate,
 } from "./time";
+import { getTimezoneShortLabel, resolvePlantTimezone } from "./timezone";
 
 export type HourlyReportStatus = "NORMAL" | "WARNING" | "ISSUE";
 
@@ -286,7 +287,17 @@ export async function runAutonomousHourlyAnalysisForUser(
   options?: { forceManual?: boolean }
 ): Promise<AutonomousHourlyRunResult> {
   const forceManual = Boolean(options?.forceManual);
-  const ist = getIstParts();
+
+  // 1. Load user's PlantConfig & resolve dynamic plantTimezone + sunrise-to-sunset window
+  const config = await prisma.plantConfig.upsert({
+    where: { userId },
+    update: {},
+    create: { userId },
+  });
+
+  const plantTz = resolvePlantTimezone(config.plantTimezone);
+  const tzAbbr = getTimezoneShortLabel(plantTz);
+  const ist = getIstParts(new Date(), plantTz);
   const hourSlot = ist.hour;
   const lockKey = `${userId}:${ist.dateStr}:${hourSlot}:${forceManual ? "manual" : "auto"}`;
 
@@ -297,18 +308,12 @@ export async function runAutonomousHourlyAnalysisForUser(
   }
 
   const runPromise = (async (): Promise<AutonomousHourlyRunResult> => {
-    // 1. Load user's PlantConfig & resolve dynamic sunrise-to-sunset window
-    const config = await prisma.plantConfig.upsert({
-      where: { userId },
-      update: {},
-      create: { userId },
-    });
-
     const coords = resolvePlantCoordinates(config.latitude, config.longitude);
     let sunWin = computeSunriseSunsetForDate({
       latitude: coords.latitude,
       longitude: coords.longitude,
       dateStr: ist.dateStr,
+      plantTimezone: plantTz,
     });
     try {
       const quickWeather = await getWeatherAndSolarForecast({
@@ -327,7 +332,7 @@ export async function runAutonomousHourlyAnalysisForUser(
       return {
         executed: false,
         skipped: true,
-        reason: `Outside active daylight window (Sunrise ${sunWin.sunrise12h} – Sunset ${sunWin.sunset12h} IST).`,
+        reason: `Outside active daylight window (Sunrise ${sunWin.sunrise12h} – Sunset ${sunWin.sunset12h} ${tzAbbr}).`,
         dateStr: ist.dateStr,
         hourSlot,
       };
@@ -348,7 +353,7 @@ export async function runAutonomousHourlyAnalysisForUser(
         return {
           executed: false,
           skipped: true,
-          reason: "Hourly report already generated for this IST hour slot.",
+          reason: `Hourly report already generated for this ${tzAbbr} hour slot.`,
           dateStr: ist.dateStr,
           hourSlot,
           report: mapHourlyReport(existing),
@@ -382,8 +387,11 @@ export async function runAutonomousHourlyAnalysisForUser(
 
     const liveSunWin = snapshot.weather.todaySunWindow ?? sunWin;
 
-    const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(ist.dateStr);
-    const hourStartUtc = makeIstDate(ist.dateStr, hourSlot, 0, 0);
+    const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(
+      ist.dateStr,
+      plantTz
+    );
+    const hourStartUtc = makeIstDate(ist.dateStr, hourSlot, 0, 0, plantTz);
     const hourEndUtc = new Date(hourStartUtc.getTime() + 60 * 60 * 1000 - 1);
 
     const [
@@ -599,7 +607,7 @@ STRICT RULES:
    - Use "ISSUE" if grid voltage >= ${config.voltageThreshold}V, active inverter fault exists, OR sharp daytime drop occurred under clear skies (low cloud cover, zero rain). Do NOT flag rain/heavy overcast weather drops as hardware faults.
    - Use "WARNING" if voltage is ${config.voltageWarning}V–${(config.voltageThreshold - 0.1).toFixed(1)}V or 14-day clear-sky efficiency < 88% (dust buildup).
    - Use "NORMAL" when performing normally or matching weather-adjusted expectedPowerKw (${expectedPowerKw} kW) under clouds (${cloudCoverPct}%) / rain (${precipitationMm} mm).
-4. ALL descriptive text ("whatHappenedMl", "problemsDetectedMl", "solutionMl") MUST be written in clear, natural Malayalam using 12-hour IST times (hh:mm AM/PM) and INR (₹).
+4. ALL descriptive text ("whatHappenedMl", "problemsDetectedMl", "solutionMl") MUST be written in clear, natural Malayalam using 12-hour local plant times (hh:mm AM/PM) and INR (₹).
 5. NEVER include raw inverter error codes (like F18, F33, F35, 2101021). Explain causes in everyday Malayalam.
 6. If status is "NORMAL" and no issues were found, set "problemsDetectedMl" to "${HEALTHY_PROBLEMS_ML}".
 7. "whatHappenedMl": 2 concise Malayalam sentences citing key actual vs predicted watts, kWh, voltage, and cloud/rain metrics.
@@ -831,6 +839,7 @@ export async function getHourlyAiReportsForDate(
 ): Promise<{
   dateStr: string;
   todayIst: string;
+  timezone: string;
   isToday: boolean;
   activeWindow: {
     startHour: number;
@@ -841,7 +850,9 @@ export async function getHourlyAiReportsForDate(
   };
   reports: HourlyAiReportDto[];
 }> {
-  const todayIst = getIstParts().dateStr;
+  const config = await prisma.plantConfig.findUnique({ where: { userId } });
+  const plantTz = resolvePlantTimezone(config?.plantTimezone);
+  const todayIst = getIstParts(new Date(), plantTz).dateStr;
   const dateStr =
     requestedDate &&
     /^\d{4}-\d{2}-\d{2}$/.test(requestedDate) &&
@@ -849,19 +860,17 @@ export async function getHourlyAiReportsForDate(
       ? requestedDate
       : todayIst;
 
-  const [rows, config] = await Promise.all([
-    prisma.hourlyAiReport.findMany({
-      where: { userId, dateStr },
-      orderBy: { hourSlot: "desc" },
-    }),
-    prisma.plantConfig.findUnique({ where: { userId } }),
-  ]);
+  const rows = await prisma.hourlyAiReport.findMany({
+    where: { userId, dateStr },
+    orderBy: { hourSlot: "desc" },
+  });
 
   const coords = resolvePlantCoordinates(config?.latitude, config?.longitude);
   let sunWin = computeSunriseSunsetForDate({
     latitude: coords.latitude,
     longitude: coords.longitude,
     dateStr,
+    plantTimezone: plantTz,
   });
   if (config) {
     try {
@@ -881,6 +890,7 @@ export async function getHourlyAiReportsForDate(
   return {
     dateStr,
     todayIst,
+    timezone: plantTz,
     isToday: dateStr === todayIst,
     activeWindow: {
       startHour: sunWin.startHour,

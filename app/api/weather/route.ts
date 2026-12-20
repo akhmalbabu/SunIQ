@@ -19,6 +19,7 @@ import {
 import { fetchDeyeIntradayForDate } from "@/lib/deye-service";
 import { buildWeatherMergedCurve } from "@/lib/telemetry-merge";
 import { getIstDayBounds, getIstParts, shiftIstDate } from "@/lib/time";
+import { resolvePlantTimezone } from "@/lib/timezone";
 
 const WEATHER_READING_SELECT = {
   timestamp: true,
@@ -35,7 +36,8 @@ async function buildWeatherDateResponse(
   forceRefresh: boolean
 ) {
   const userId = config.userId;
-  const todayIst = getIstParts().dateStr;
+  const plantTz = resolvePlantTimezone(config.plantTimezone);
+  const todayIst = getIstParts(new Date(), plantTz).dateStr;
   const maxForecastDate = shiftIstDate(todayIst, 6);
   const selectedDate =
     dateParam &&
@@ -47,11 +49,17 @@ async function buildWeatherDateResponse(
 
   const isToday = selectedDate === todayIst;
   const isFuture = selectedDate > todayIst;
-  const { startUtc, endUtc } = getIstDayBounds(selectedDate);
-  const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(todayIst);
+  const { startUtc, endUtc } = getIstDayBounds(selectedDate, plantTz);
+  const { startUtc: todayStartUtc, endUtc: todayEndUtc } = getIstDayBounds(
+    todayIst,
+    plantTz
+  );
   const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000);
   const fourteenDaysAgoDate = shiftIstDate(todayIst, -14);
-  const { startUtc: fourteenDaysStartUtc } = getIstDayBounds(fourteenDaysAgoDate);
+  const { startUtc: fourteenDaysStartUtc } = getIstDayBounds(
+    fourteenDaysAgoDate,
+    plantTz
+  );
 
   const [
     weatherCacheRow,
@@ -244,9 +252,10 @@ async function buildWeatherDateResponse(
     readings: recentShadowReadings,
     logs: recentShadowLogs,
     hourlyByDateMap: weather.hourlyByDateMap,
+    plantTimezone: weather.timezone,
   });
 
-  const istNow = getIstParts();
+  const istNow = getIstParts(new Date(), weather.timezone);
   const applianceAdvice = computeSmartApplianceAdvice({
     todayHourly: weather.todayHourly,
     sunWindow: weather.todaySunWindow,
@@ -286,6 +295,7 @@ async function buildWeatherDateResponse(
     capacityKw: config.capacityKw,
     startHour: view.selectedSummary.startHour,
     endHour: view.selectedSummary.endHour,
+    plantTimezone: weather.timezone,
   });
 
   const chartSeries = mergedCurve
@@ -297,7 +307,7 @@ async function buildWeatherDateResponse(
 
   if (chartSeries.length === 0 && readings.length > 0 && !view.isFuture) {
     for (const r of readings) {
-      const p = getIstParts(r.timestamp);
+      const p = getIstParts(r.timestamp, weather.timezone);
       chartSeries.push({
         timeKey: `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`,
         actualPowerW: Math.round(r.powerW),

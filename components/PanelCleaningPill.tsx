@@ -10,7 +10,8 @@ import { useIsMounted } from "@/lib/use-mounted";
 
 interface PanelCleaningPillProps {
   status: PanelCleaningStatus;
-  onCleaned?: (todayIst: string) => void;
+  plantTimezone?: string | null;
+  onCleaned?: (todayLocal: string) => void;
 }
 
 export function getLastCleanStorageKey(userId?: string | null): string {
@@ -28,11 +29,15 @@ function readStoredCleanDate(userId?: string | null): string | null {
   }
 }
 
-export function PanelCleaningPill({ status, onCleaned }: PanelCleaningPillProps) {
+export function PanelCleaningPill({
+  status,
+  plantTimezone,
+  onCleaned,
+}: PanelCleaningPillProps) {
   const { user } = useAuth();
   const userId = user?.id;
   const mounted = useIsMounted();
-  const todayIst = getIstParts().dateStr;
+  const todayIst = getIstParts(new Date(), plantTimezone).dateStr;
 
   const [clickedToday, setClickedToday] = useState(false);
   const [saving, setSaving] = useState(false);

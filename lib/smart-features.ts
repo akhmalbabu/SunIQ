@@ -304,11 +304,10 @@ export interface PanelCleaningStatus {
   statusText: string;
 }
 
+import { diffDaysPlant } from "./timezone";
+
 function diffDaysIst(earlierDateStr: string, laterDateStr: string): number {
-  const t1 = new Date(`${earlierDateStr}T12:00:00+05:30`).getTime();
-  const t2 = new Date(`${laterDateStr}T12:00:00+05:30`).getTime();
-  if (!Number.isFinite(t1) || !Number.isFinite(t2)) return 0;
-  return Math.max(0, Math.round((t2 - t1) / 86_400_000));
+  return Math.max(0, diffDaysPlant(earlierDateStr, laterDateStr));
 }
 
 export function computePanelCleaningStatus(params: {

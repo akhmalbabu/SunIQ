@@ -1,4 +1,5 @@
 import { formatHourMinute12h, formatIstDateShort } from "./time";
+import { getStandardMeridianDeg } from "./timezone";
 
 export type KeralaSeason =
   | "Winter"
@@ -44,7 +45,6 @@ export interface SunWindowBounds {
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
-const IST_MERIDIAN_DEG = 82.5;
 
 export const DEFAULT_KERALA_LAT = 11.0;
 export const DEFAULT_KERALA_LNG = 75.9;
@@ -120,13 +120,14 @@ export function dateStrToDayOfYear(dateStr: string): number {
 
 /**
  * Calculates real astronomical solar elevation and azimuth (Spencer / NOAA equations)
- * for an Indian Standard Time (IST = UTC+5:30) timestamp at the plant's GPS coordinates.
+ * for a local clock timestamp in `plantTimezone` at the plant's GPS coordinates.
  */
 export function calculateSolarPosition(params: {
   latitude: number;
   longitude: number;
   dateStr: string;
   minuteOfDay: number;
+  plantTimezone?: string | null;
 }): SolarPosition {
   const [rawY, rawM, rawD] = params.dateStr.split("-").map(Number);
   const year = rawY || 2026;
@@ -137,7 +138,7 @@ export function calculateSolarPosition(params: {
   const hour24 = Math.floor(params.minuteOfDay / 60) % 24;
   const minute = Math.round(params.minuteOfDay % 60);
 
-  // Fractional year (radians) using local IST clock hour
+  // Fractional year (radians) using local plant clock hour
   const gamma = ((2 * Math.PI) / 365) * (doy - 1 + (hour24 - 12) / 24);
 
   // Equation of time (minutes)
@@ -159,8 +160,9 @@ export function calculateSolarPosition(params: {
     0.002697 * Math.cos(3 * gamma) +
     0.00148 * Math.sin(3 * gamma);
 
-  // True solar time in minutes (IST standard meridian = 82.5° E)
-  const timeOffsetMin = eqTime + 4 * (params.longitude - IST_MERIDIAN_DEG);
+  // True solar time in minutes using the plant timezone's exact standard meridian
+  const meridianDeg = getStandardMeridianDeg(params.plantTimezone, params.dateStr);
+  const timeOffsetMin = eqTime + 4 * (params.longitude - meridianDeg);
   const trueSolarTimeMin = (params.minuteOfDay + timeOffsetMin + 1440) % 1440;
   const hourAngleDeg = trueSolarTimeMin / 4 - 180;
   const hourAngleRad = hourAngleDeg * DEG_TO_RAD;
@@ -230,12 +232,13 @@ export function solarAnglesToWorldPoint(
 
 /**
  * Computes astronomical local sunrise & sunset (standard 90.833° refraction horizon)
- * in IST for the plant's GPS coordinates and date.
+ * in `plantTimezone` for the plant's GPS coordinates and date.
  */
 export function computeSunriseSunsetForDate(params: {
   latitude: number;
   longitude: number;
   dateStr: string;
+  plantTimezone?: string | null;
 }): SunWindowBounds {
   const [rawY, rawM, rawD] = params.dateStr.split("-").map(Number);
   const year = rawY || 2026;
@@ -270,8 +273,8 @@ export function computeSunriseSunsetForDate(params: {
     )
   );
   const haDeg = Math.acos(cosHa) * RAD_TO_DEG;
-  const solarNoonMin =
-    720 - 4 * (params.longitude - IST_MERIDIAN_DEG) - eqTime;
+  const meridianDeg = getStandardMeridianDeg(params.plantTimezone, params.dateStr);
+  const solarNoonMin = 720 - 4 * (params.longitude - meridianDeg) - eqTime;
 
   const sunriseMinute = Math.min(
     720,
@@ -325,11 +328,13 @@ export function resolveSunWindow(params: {
   latitude: number;
   longitude: number;
   dateStr: string;
+  plantTimezone?: string | null;
 }): SunWindowBounds {
   const astro = computeSunriseSunsetForDate({
     latitude: params.latitude,
     longitude: params.longitude,
     dateStr: params.dateStr,
+    plantTimezone: params.plantTimezone,
   });
 
   const apiSrMin = parseClockMinutesFromIso(params.sunriseIso);
@@ -371,6 +376,7 @@ export function computeSunPathPoints(params: {
   sunsetMinute?: number;
   radius?: number;
   stepMinutes?: number;
+  plantTimezone?: string | null;
 }): SunPathPoint3D[] {
   const radius = params.radius ?? 11.2;
   const step = params.stepMinutes ?? 15;
@@ -378,6 +384,7 @@ export function computeSunPathPoints(params: {
     latitude: params.latitude,
     longitude: params.longitude,
     dateStr: params.dateStr,
+    plantTimezone: params.plantTimezone,
   });
   const startMin = params.sunriseMinute ?? astro.sunriseMinute;
   const endMin = params.sunsetMinute ?? astro.sunsetMinute;
@@ -394,6 +401,7 @@ export function computeSunPathPoints(params: {
       longitude: params.longitude,
       dateStr: params.dateStr,
       minuteOfDay: m,
+      plantTimezone: params.plantTimezone,
     });
     const clampedEl =
       m === startMin || m === endMin ? 0.4 : Math.max(0.4, pos.elevationDeg);

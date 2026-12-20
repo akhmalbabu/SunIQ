@@ -8,6 +8,13 @@ import {
 } from "@/lib/solar-3d-config";
 import { getWeatherAndSolarForecast } from "@/lib/weather-service";
 import { formatIstDateTime12h, getBillingCycleWindow } from "@/lib/time";
+import {
+  formatPlantIso,
+  getTimezoneShortLabel,
+  isValidTimeZone,
+  resolvePlantTimezone,
+  resolveTimezoneFromCoordinates,
+} from "@/lib/timezone";
 
 function maskGeminiKey(key?: string | null): string {
   const trimmed = key?.trim() ?? "";
@@ -33,6 +40,7 @@ export async function GET(request: NextRequest) {
       "https://india-developer.deyecloud.com/v1.0";
     const effectiveAppId = config.deyeAppId?.trim() || "";
     const effectiveAppSecret = config.deyeAppSecret?.trim() || "";
+    const plantTimezone = resolvePlantTimezone(config.plantTimezone);
 
     return NextResponse.json(
       {
@@ -55,6 +63,9 @@ export async function GET(request: NextRequest) {
         capacityKw: config.capacityKw,
         latitude: config.latitude,
         longitude: config.longitude,
+        plantTimezone,
+        tzAbbr: getTimezoneShortLabel(plantTimezone),
+        localTime: formatPlantIso(new Date(), plantTimezone),
         panelTilt: config.panelTilt,
         panelAzimuth: config.panelAzimuth,
         panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
@@ -74,7 +85,7 @@ export async function GET(request: NextRequest) {
         carriedForwardUnits: config.carriedForwardUnits,
         installationCostInr: config.installationCostInr,
         lastSyncedLabel: config.lastSyncedAt
-          ? formatIstDateTime12h(config.lastSyncedAt)
+          ? formatIstDateTime12h(config.lastSyncedAt, plantTimezone)
           : "Never",
       },
       { headers: { "Cache-Control": "no-store" } }
@@ -110,6 +121,36 @@ async function handleSaveSettings(request: NextRequest) {
 
     const longitude = num(body.longitude);
     if (longitude !== null) data.longitude = longitude;
+
+    const coordsChanged =
+      (latitude !== null && Math.abs(latitude - auth.config.latitude) > 0.0001) ||
+      (longitude !== null && Math.abs(longitude - auth.config.longitude) > 0.0001);
+
+    const requestedTz =
+      typeof body.plantTimezone === "string" && isValidTimeZone(body.plantTimezone)
+        ? body.plantTimezone.trim()
+        : null;
+
+    if (coordsChanged) {
+      const nextLat = latitude !== null ? latitude : auth.config.latitude;
+      const nextLon = longitude !== null ? longitude : auth.config.longitude;
+      const resolvedFromApi = await resolveTimezoneFromCoordinates(nextLat, nextLon);
+      if (resolvedFromApi) {
+        data.plantTimezone = resolvedFromApi;
+      } else if (requestedTz) {
+        data.plantTimezone = requestedTz;
+      }
+    } else if (requestedTz) {
+      data.plantTimezone = requestedTz;
+    } else if (!auth.config.plantTimezone) {
+      const resolvedFromApi = await resolveTimezoneFromCoordinates(
+        auth.config.latitude,
+        auth.config.longitude
+      );
+      if (resolvedFromApi) {
+        data.plantTimezone = resolvedFromApi;
+      }
+    }
 
     const panelTilt = num(body.panelTilt);
     if (panelTilt !== null) data.panelTilt = Math.max(0, Math.min(60, panelTilt));
@@ -201,22 +242,30 @@ async function handleSaveSettings(request: NextRequest) {
       (data.invertCtDirection !== undefined &&
         data.invertCtDirection !== auth.config.invertCtDirection);
 
+    const tzChanged =
+      data.plantTimezone !== undefined &&
+      data.plantTimezone !== auth.config.plantTimezone;
+
     const updated = await prisma.plantConfig.update({
       where: { userId: auth.user.id },
       data,
     });
 
-    if (ctChanged) {
+    const updatedTz = resolvePlantTimezone(updated.plantTimezone);
+
+    if (ctChanged || tzChanged || coordsChanged) {
       clearLiveDeyeCache(auth.user.id);
-      if (updated.deyeAccessToken && updated.stationId) {
-        const uid = auth.user.id;
-        after(() => syncDeyeData(uid, { backfill: false }).catch(() => undefined));
-      }
+    }
+
+    if (ctChanged && updated.deyeAccessToken && updated.stationId) {
+      const uid = auth.user.id;
+      after(() => syncDeyeData(uid, { backfill: false }).catch(() => undefined));
     }
 
     const weatherChanged =
       data.latitude !== undefined ||
       data.longitude !== undefined ||
+      tzChanged ||
       data.panelTilt !== undefined ||
       data.panelAzimuth !== undefined ||
       data.capacityKw !== undefined;
@@ -226,7 +275,11 @@ async function handleSaveSettings(request: NextRequest) {
         ? prisma.billingCalibration.updateMany({
             where: {
               userId: auth.user.id,
-              cycleStart: getBillingCycleWindow(updated.billingResetDay).cycleStart,
+              cycleStart: getBillingCycleWindow(
+                updated.billingResetDay,
+                new Date(),
+                updatedTz
+              ).cycleStart,
             },
             data: { carriedForwardKwh: updated.carriedForwardUnits },
           })
@@ -245,6 +298,9 @@ async function handleSaveSettings(request: NextRequest) {
     return NextResponse.json(
       {
         success: true,
+        plantTimezone: updatedTz,
+        tzAbbr: getTimezoneShortLabel(updatedTz),
+        localTime: formatPlantIso(new Date(), updatedTz),
         hasGeminiKey: Boolean(effectiveKey),
         maskedGeminiKey: maskGeminiKey(effectiveKey),
         panelLayoutConfig: sanitizePanelLayoutPrefs(updated.panelLayoutConfig),

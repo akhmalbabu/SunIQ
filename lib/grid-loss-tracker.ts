@@ -59,6 +59,7 @@ function getExpectedKwAtDateHour(params: {
   longitude: number;
   capacityKw: number;
   hourlyByDateMap: Record<string, HourlySolarWeather[]>;
+  plantTimezone?: string | null;
 }): number {
   const hour = Math.floor(params.minuteOfDay / 60);
   const wHour = params.hourlyByDateMap[params.dateStr]?.find((h) => h.hour === hour);
@@ -71,6 +72,7 @@ function getExpectedKwAtDateHour(params: {
     longitude: params.longitude,
     dateStr: params.dateStr,
     minuteOfDay: params.minuteOfDay,
+    plantTimezone: params.plantTimezone,
   });
   const sim = simulateSolarPowerAtTime({
     elevationDeg: pos.elevationDeg,
@@ -95,6 +97,7 @@ export function computeMonthlyGridLossReport(params: {
   longitude: number;
   capacityKw: number;
   importTariffInr: number;
+  plantTimezone?: string | null;
   readings: Array<{
     timestamp: Date;
     powerW: number;
@@ -130,7 +133,7 @@ export function computeMonthlyGridLossReport(params: {
   >();
 
   for (const r of params.readings) {
-    const parts = getIstParts(r.timestamp);
+    const parts = getIstParts(r.timestamp, params.plantTimezone);
     if (!parts.dateStr.startsWith(params.monthPrefix)) continue;
     const minuteOfDay = parts.hour * 60 + parts.minute;
     const key = `${parts.dateStr}:${String(minuteOfDay).padStart(4, "0")}`;
@@ -175,6 +178,7 @@ export function computeMonthlyGridLossReport(params: {
       latitude: params.latitude,
       longitude: params.longitude,
       dateStr,
+      plantTimezone: params.plantTimezone,
     });
 
     interface ActiveEpisode {
@@ -272,12 +276,13 @@ export function computeMonthlyGridLossReport(params: {
 
   // Include persisted VoltageEvents (e.g. Deye F35/F41 alerts) if not already covered
   for (const ev of params.persistedEvents) {
-    const parts = getIstParts(ev.timestamp);
+    const parts = getIstParts(ev.timestamp, params.plantTimezone);
     if (!parts.dateStr.startsWith(params.monthPrefix)) continue;
     const sunWin = computeSunriseSunsetForDate({
       latitude: params.latitude,
       longitude: params.longitude,
       dateStr: parts.dateStr,
+      plantTimezone: params.plantTimezone,
     });
     const startMin = parts.hour * 60 + parts.minute;
     if (startMin < sunWin.sunriseMinute + 15 || startMin > sunWin.sunsetMinute - 15) {
@@ -377,11 +382,12 @@ export function build24HourVoltageHeatmap(params: {
     gridVoltageV: number;
   }>;
   liveOverlay?: { hour: number; gridVoltageV: number } | null;
+  plantTimezone?: string | null;
 }): VoltageHeatmap24hSummary {
   const buckets: number[][] = Array.from({ length: 24 }, () => []);
 
   for (const r of params.readings) {
-    const parts = getIstParts(r.timestamp);
+    const parts = getIstParts(r.timestamp, params.plantTimezone);
     if (parts.dateStr !== params.dateStr) continue;
     if (r.gridVoltageV >= 0 && r.gridVoltageV <= 320) {
       buckets[parts.hour].push(r.gridVoltageV);

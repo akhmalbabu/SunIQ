@@ -34,6 +34,7 @@ export interface PowerFlowCardProps {
   deyeConnected?: boolean;
   latitude?: number | null;
   longitude?: number | null;
+  plantTimezone?: string | null;
   capacityKw?: number;
   dayEnergyKwh?: number;
   gridVoltageV?: number;
@@ -81,6 +82,7 @@ export function PowerFlowCard({
   deyeConnected = true,
   latitude,
   longitude,
+  plantTimezone,
   capacityKw = 5.0,
   dayEnergyKwh = 0,
   gridVoltageV = 0,
@@ -119,8 +121,9 @@ export function PowerFlowCard({
         latitude: coords.latitude,
         longitude: coords.longitude,
         dateStr: activeDateStr,
+        plantTimezone,
       }),
-    [simMode, sunriseIso, sunsetIso, coords.latitude, coords.longitude, activeDateStr]
+    [simMode, sunriseIso, sunsetIso, coords.latitude, coords.longitude, activeDateStr, plantTimezone]
   );
 
   const minScrubMin = activeSunWindow.startHour * 60;
@@ -138,8 +141,9 @@ export function PowerFlowCard({
         longitude: coords.longitude,
         dateStr: activeDateStr,
         minuteOfDay: activeMinute,
+        plantTimezone,
       }),
-    [coords.latitude, coords.longitude, activeDateStr, activeMinute]
+    [coords.latitude, coords.longitude, activeDateStr, activeMinute, plantTimezone]
   );
 
   const hasExternalCt = Boolean(externalCtInstalled);
@@ -314,6 +318,7 @@ export function PowerFlowCard({
             latitude={coords.latitude}
             longitude={coords.longitude}
             dateStr={activeDateStr}
+            plantTimezone={plantTimezone}
             sunriseMinute={activeSunWindow.sunriseMinute}
             sunsetMinute={activeSunWindow.sunsetMinute}
             activeMinute={activeMinute}

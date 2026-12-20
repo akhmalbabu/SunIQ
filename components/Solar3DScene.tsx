@@ -21,6 +21,7 @@ export interface Solar3DSceneProps {
   latitude: number;
   longitude: number;
   dateStr: string;
+  plantTimezone?: string | null;
   sunriseMinute?: number;
   sunsetMinute?: number;
   activeMinute?: number;
@@ -312,7 +313,8 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       lng: number,
       dateStr: string,
       sunriseMinute?: number,
-      sunsetMinute?: number
+      sunsetMinute?: number,
+      plantTimezone?: string | null
     ) => void;
     rebuildSingleRoof?: (layout: PanelLayoutPreferences) => void;
   }>({});
@@ -875,7 +877,8 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       lng: number,
       dateStr: string,
       sunriseMinute?: number,
-      sunsetMinute?: number
+      sunsetMinute?: number,
+      plantTimezone?: string | null
     ) => {
       if (sunArcMesh) {
         scene.remove(sunArcMesh);
@@ -892,6 +895,7 @@ export function Solar3DScene(props: Solar3DSceneProps) {
         sunsetMinute,
         radius: SUN_ARC_RADIUS,
         stepMinutes: 15,
+        plantTimezone,
       });
 
       if (pts.length >= 2) {
@@ -908,7 +912,8 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       stateRef.current.longitude,
       stateRef.current.dateStr,
       stateRef.current.sunriseMinute,
-      stateRef.current.sunsetMinute
+      stateRef.current.sunsetMinute,
+      stateRef.current.plantTimezone
     );
     dynamicHandlersRef.current.rebuildSunPath = rebuildSunPath;
 
@@ -1220,14 +1225,15 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     };
   }, []);
 
-  // Dynamically update ONLY the single active Sun-Path arc when date, sunrise/sunset, or GPS changes
+  // Dynamically update ONLY the single active Sun-Path arc when date, sunrise/sunset, GPS, or timezone changes
   useEffect(() => {
     dynamicHandlersRef.current.rebuildSunPath?.(
       props.latitude,
       props.longitude,
       props.dateStr,
       props.sunriseMinute,
-      props.sunsetMinute
+      props.sunsetMinute,
+      props.plantTimezone
     );
   }, [
     props.latitude,
@@ -1235,6 +1241,7 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     props.dateStr,
     props.sunriseMinute,
     props.sunsetMinute,
+    props.plantTimezone,
   ]);
 
   // Dynamically update single-roof column-by-column grid, facing direction, and tilt

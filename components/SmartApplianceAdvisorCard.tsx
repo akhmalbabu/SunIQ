@@ -31,6 +31,7 @@ interface SmartApplianceAdvisorCardProps {
   todayHourly: HourlySolarWeather[];
   sunWindow?: Partial<SunWindowBounds> | null;
   livePowerW: number;
+  plantTimezone?: string | null;
 }
 
 function ApplianceIcon({ id }: { id: AppliancePresetId }) {
@@ -55,6 +56,7 @@ export function SmartApplianceAdvisorCard({
   todayHourly,
   sunWindow,
   livePowerW,
+  plantTimezone,
 }: SmartApplianceAdvisorCardProps) {
   const mounted = useIsMounted();
   const userKey = userId || "anon";
@@ -67,7 +69,7 @@ export function SmartApplianceAdvisorCard({
     ? editedByKey[userKey] ?? loadStoredAppliancePresets(userId)
     : DEFAULT_APPLIANCE_PRESETS;
 
-  const ist = getIstParts();
+  const ist = getIstParts(new Date(), plantTimezone);
   const isGeneratingDaylight =
     livePowerW >= 25 &&
     ist.hour >= (sunWindow?.startHour ?? 5) &&

@@ -5,14 +5,18 @@ import {
   CheckCircle2,
   Compass,
   Download,
+  Globe,
   History,
   KeyRound,
   LogIn,
   LogOut,
+  MapPin,
   Save,
+  Search,
   Smartphone,
   User,
 } from "lucide-react";
+import { getPlantDateParts, resolvePlantTimezone } from "@/lib/timezone";
 import { BrandLogo } from "@/components/BrandLogo";
 import { PageLoader } from "@/components/PageLoader";
 import { useAuth } from "@/components/AuthProvider";
@@ -42,6 +46,9 @@ interface SettingsPayload {
   capacityKw: number;
   latitude: number;
   longitude: number;
+  plantTimezone?: string;
+  tzAbbr?: string;
+  localTime?: string;
   panelTilt: number;
   panelAzimuth: number;
   efficiencyCalFactor: number;
@@ -147,6 +154,20 @@ export default function SettingsPage() {
   const [longitude, setLongitude] = useState(
     cached ? String(cached.longitude) : "75.9924238"
   );
+  const [plantTimezone, setPlantTimezone] = useState(
+    cached?.plantTimezone || resolvePlantTimezone()
+  );
+  const [cityQuery, setCityQuery] = useState("");
+  const [cityResults, setCityResults] = useState<
+    Array<{
+      id: number;
+      displayLabel: string;
+      latitude: number;
+      longitude: number;
+      timezone: string;
+    }>
+  >([]);
+  const [citySearching, setCitySearching] = useState(false);
   const [panelTilt, setPanelTilt] = useState(
     cached ? String(cached.panelTilt) : "12"
   );
@@ -241,6 +262,7 @@ export default function SettingsPage() {
           setCapacityKw(String(s.capacityKw));
           setLatitude(String(s.latitude));
           setLongitude(String(s.longitude));
+          if (s.plantTimezone) setPlantTimezone(s.plantTimezone);
           setPanelTilt(String(s.panelTilt));
           setPanelAzimuth(String(s.panelAzimuth));
           setRoofPreset(detectRoofPreset(s.panelTilt, s.panelAzimuth));
@@ -393,6 +415,46 @@ export default function SettingsPage() {
     }
   };
 
+  const handleCitySearch = async () => {
+    const q = cityQuery.trim();
+    if (q.length < 2) return;
+    setCitySearching(true);
+    try {
+      const res = await fetch(
+        `/api/location/search?q=${encodeURIComponent(q)}`,
+        { cache: "no-store" }
+      );
+      if (res.ok) {
+        const json = (await res.json()) as {
+          results?: Array<{
+            id: number;
+            displayLabel: string;
+            latitude: number;
+            longitude: number;
+            timezone: string;
+          }>;
+        };
+        setCityResults(json.results ?? []);
+      }
+    } finally {
+      setCitySearching(false);
+    }
+  };
+
+  const handleSelectCity = (item: {
+    displayLabel: string;
+    latitude: number;
+    longitude: number;
+    timezone: string;
+  }) => {
+    dirtyRef.current = true;
+    setLatitude(String(item.latitude));
+    setLongitude(String(item.longitude));
+    setPlantTimezone(item.timezone);
+    setCityQuery(item.displayLabel);
+    setCityResults([]);
+  };
+
   const handleSavePlantSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaveBusy(true);
@@ -413,6 +475,7 @@ export default function SettingsPage() {
           capacityKw: Number(capacityKw),
           latitude: Number(latitude),
           longitude: Number(longitude),
+          plantTimezone: plantTimezone.trim() || undefined,
           panelTilt: Number(panelTilt),
           panelAzimuth: Number(panelAzimuth),
           voltageWarning: Number(voltageWarning),
@@ -431,6 +494,7 @@ export default function SettingsPage() {
 
       const json = (await res.json()) as {
         success?: boolean;
+        plantTimezone?: string;
         hasGeminiKey?: boolean;
         maskedGeminiKey?: string;
         error?: string;
@@ -438,6 +502,7 @@ export default function SettingsPage() {
 
       if (res.ok && json.success) {
         dirtyRef.current = false;
+        if (json.plantTimezone) setPlantTimezone(json.plantTimezone);
         setHasGeminiKey(Boolean(json.hasGeminiKey));
         setMaskedGeminiKey(json.maskedGeminiKey || "");
         setGeminiApiKey("");
@@ -790,6 +855,90 @@ export default function SettingsPage() {
                 onChange={(e) => setVoltageThreshold(e.target.value)}
                 className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs tabular-nums"
               />
+            </div>
+          </div>
+
+          {/* City Search & Dynamic Plant Timezone */}
+          <div className="rounded-xl liquid-subcard p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-zinc-100">
+                <Globe className="h-3.5 w-3.5 text-emerald-600" />
+                <span>Plant Location &amp; Timezone Engine</span>
+              </div>
+              {(() => {
+                const p = getPlantDateParts(new Date(), plantTimezone);
+                return (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    {p.timezone} ({p.tzAbbr}) · {p.dateStr} {p.time12h}
+                  </span>
+                );
+              })()}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+              <div className="sm:col-span-2 relative">
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-zinc-400 mb-1">
+                  Search City Worldwide (auto-sets coordinates &amp; timezone)
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={cityQuery}
+                    onChange={(e) => setCityQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleCitySearch();
+                      }
+                    }}
+                    placeholder="e.g. Kochi, Dubai, London, New York..."
+                    className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleCitySearch()}
+                    disabled={citySearching}
+                    className="liquid-press inline-flex items-center gap-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-medium px-3 py-2 shrink-0"
+                  >
+                    <Search className="h-3.5 w-3.5" />
+                    <span>{citySearching ? "..." : "Find"}</span>
+                  </button>
+                </div>
+
+                {cityResults.length > 0 && (
+                  <div className="mt-1.5 rounded-xl border border-slate-200/70 dark:border-white/10 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl shadow-lg overflow-hidden divide-y divide-slate-200/50 dark:divide-white/5">
+                    {cityResults.map((item) => (
+                      <button
+                        key={`${item.id}-${item.latitude}-${item.longitude}`}
+                        type="button"
+                        onClick={() => handleSelectCity(item)}
+                        className="w-full text-left px-3 py-2 hover:bg-emerald-500/10 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="flex items-center gap-1.5 font-medium text-slate-800 dark:text-zinc-100 truncate">
+                          <MapPin className="h-3 w-3 text-emerald-600 shrink-0" />
+                          <span className="truncate">{item.displayLabel}</span>
+                        </span>
+                        <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-300 shrink-0">
+                          {item.timezone}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-zinc-400 mb-1">
+                  IANA Timezone
+                </label>
+                <input
+                  type="text"
+                  value={plantTimezone}
+                  onChange={(e) => setPlantTimezone(e.target.value)}
+                  placeholder="Auto (e.g. Asia/Kolkata)"
+                  className="w-full rounded-xl liquid-subcard px-3 py-2 text-xs font-mono"
+                />
+              </div>
             </div>
           </div>
 

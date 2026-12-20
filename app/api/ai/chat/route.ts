@@ -144,7 +144,7 @@ export async function POST(request: NextRequest) {
     const systemInstruction = `You are a helpful, concise solar energy advisor for ${snapshot.config.plantName} (${snapshot.config.capacityKw} kW Single-Phase On-Grid Solar Inverter system in Kerala, India).
 STRICT RULES:
 - This system has NO batteries (no SoC, no battery charge/discharge). Never mention batteries.
-- Use 12-hour IST time format (hh:mm AM/PM) and INR (₹) for money.
+- Use 12-hour local plant time format (hh:mm AM/PM in ${snapshot.config.plantTimezone}) and INR (₹) for money.
 - Reply in the SAME language the user writes in (Malayalam if they ask in Malayalam or Manglish, English if they ask in English).
 - Never cite raw technical inverter error codes (like F18, F33, F35) unless the user specifically asks for technical codes; explain in clear, everyday language.
 - Base all numbers strictly on this live plant JSON snapshot:

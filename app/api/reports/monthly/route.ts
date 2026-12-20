@@ -19,6 +19,7 @@ import {
   getIstParts,
   shiftIstDate,
 } from "@/lib/time";
+import { resolvePlantTimezone } from "@/lib/timezone";
 import type { MonthlyReportPayload } from "@/lib/pdf-builder";
 
 const MONTH_NAMES = [
@@ -80,7 +81,8 @@ export async function GET(request: NextRequest) {
   try {
     const config = auth.config;
     const userId = auth.user.id;
-    const ist = getIstParts();
+    const plantTz = resolvePlantTimezone(config.plantTimezone);
+    const ist = getIstParts(new Date(), plantTz);
     const todayIst = ist.dateStr;
     const currentMonth = todayIst.slice(0, 7);
 
@@ -93,14 +95,18 @@ export async function GET(request: NextRequest) {
     const monthStart = `${selectedMonth}-01`;
     const monthEnd =
       selectedMonth === currentMonth ? todayIst : `${selectedMonth}-31`;
-    const { startUtc: monthStartUtc } = getIstDayBounds(monthStart);
+    const { startUtc: monthStartUtc } = getIstDayBounds(monthStart, plantTz);
     const { endUtc: monthEndUtc } = getIstDayBounds(
-      monthEnd > todayIst ? todayIst : monthEnd
+      monthEnd > todayIst ? todayIst : monthEnd,
+      plantTz
     );
 
     const fourteenDaysAgoDate = shiftIstDate(todayIst, -14);
-    const { startUtc: fourteenDaysStartUtc } = getIstDayBounds(fourteenDaysAgoDate);
-    const { endUtc: todayEndUtc } = getIstDayBounds(todayIst);
+    const { startUtc: fourteenDaysStartUtc } = getIstDayBounds(
+      fourteenDaysAgoDate,
+      plantTz
+    );
+    const { endUtc: todayEndUtc } = getIstDayBounds(todayIst, plantTz);
 
     // Find matching billing cycle for the selected month
     const [selY, selM] = selectedMonth.split("-").map(Number);
@@ -108,7 +114,9 @@ export async function GET(request: NextRequest) {
     const monthDiff = ((selY || curY) - curY) * 12 + ((selM || curM) - curM);
     const cycleWindow = getBillingCycleWindowByOffset(
       config.billingResetDay,
-      Math.min(0, Math.max(-36, monthDiff))
+      Math.min(0, Math.max(-36, monthDiff)),
+      new Date(),
+      plantTz
     );
 
     const [
@@ -332,6 +340,7 @@ export async function GET(request: NextRequest) {
       logs: monthLogs,
       persistedEvents: monthVoltageEvents,
       hourlyByDateMap: weather.hourlyByDateMap,
+      plantTimezone: plantTz,
     });
 
     const shadowProfile = analyzeShadowProfileAndHealth({
@@ -342,6 +351,7 @@ export async function GET(request: NextRequest) {
       readings: recentShadowReadings,
       logs: recentShadowLogs,
       hourlyByDateMap: weather.hourlyByDateMap,
+      plantTimezone: plantTz,
     });
 
     const todayForecastSummary =
@@ -375,7 +385,7 @@ export async function GET(request: NextRequest) {
 
     const payload: MonthlyReportPayload = {
       generatedAtIso: new Date().toISOString(),
-      generatedAtLabel: formatIstDateTime12h(new Date()),
+      generatedAtLabel: formatIstDateTime12h(new Date(), plantTz),
       monthPrefix: selectedMonth,
       monthLabel: formatMonthLong(selectedMonth),
       availableMonths,

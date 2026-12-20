@@ -1,101 +1,82 @@
-const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+import {
+  diffDaysPlant,
+  formatHourMinute12h,
+  formatPlantDateFull,
+  formatPlantDateShort,
+  formatPlantDateTime12h,
+  formatPlantTime12h,
+  getPlantDateParts,
+  getPlantDayBounds,
+  isDaytimeWindowPlant,
+  makePlantDate,
+  resolvePlantTimezone,
+  shiftPlantDate,
+  type PlantDateParts,
+} from "./timezone";
 
-export interface IstParts {
-  year: number;
-  month: number; // 1-12
-  day: number; // 1-31
-  hour: number; // 0-23
-  minute: number; // 0-59
-  second: number; // 0-59
-  dateStr: string; // YYYY-MM-DD
-  time12h: string; // hh:mm AM/PM
-  dayOfWeek: number; // 0 = Sun
+export { formatHourMinute12h, resolvePlantTimezone };
+
+export type IstParts = PlantDateParts;
+
+export function getIstParts(
+  date: Date = new Date(),
+  plantTimezone?: string | null
+): IstParts {
+  return getPlantDateParts(date, plantTimezone);
 }
 
-export function getIstParts(date: Date = new Date()): IstParts {
-  const ist = new Date(date.getTime() + IST_OFFSET_MS);
-  const year = ist.getUTCFullYear();
-  const month = ist.getUTCMonth() + 1;
-  const day = ist.getUTCDate();
-  const hour = ist.getUTCHours();
-  const minute = ist.getUTCMinutes();
-  const second = ist.getUTCSeconds();
-  const dayOfWeek = ist.getUTCDay();
-
-  const dateStr = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-  const time12h = formatHourMinute12h(hour, minute);
-
-  return { year, month, day, hour, minute, second, dateStr, time12h, dayOfWeek };
+export function formatIstTime12h(
+  input: Date | string | number,
+  plantTimezone?: string | null
+): string {
+  return formatPlantTime12h(input, plantTimezone);
 }
 
-export function formatHourMinute12h(hour24: number, minute: number): string {
-  const period = hour24 >= 12 ? "PM" : "AM";
-  const h12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
-  return `${String(h12).padStart(2, "0")}:${String(minute).padStart(2, "0")} ${period}`;
-}
-
-export function formatIstTime12h(input: Date | string | number): string {
-  const d = input instanceof Date ? input : new Date(input);
-  if (Number.isNaN(d.getTime())) return "--:--";
-  return getIstParts(d).time12h;
-}
-
-export function formatIstDateTime12h(input: Date | string | number): string {
-  const d = input instanceof Date ? input : new Date(input);
-  if (Number.isNaN(d.getTime())) return "--";
-  const p = getIstParts(d);
-  const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  return `${monthNames[p.month - 1]} ${p.day}, ${p.time12h}`;
+export function formatIstDateTime12h(
+  input: Date | string | number,
+  plantTimezone?: string | null
+): string {
+  return formatPlantDateTime12h(input, plantTimezone);
 }
 
 export function formatIstDateShort(dateStr: string): string {
-  const [y, m, d] = dateStr.split("-").map(Number);
-  if (!y || !m || !d) return dateStr;
-  const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  return `${monthNames[m - 1]} ${d}`;
+  return formatPlantDateShort(dateStr);
 }
 
 export function formatIstDateFull(dateStr: string): string {
-  const [y, m, d] = dateStr.split("-").map(Number);
-  if (!y || !m || !d) return dateStr;
-  const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  return `${monthNames[m - 1]} ${d}, ${y}`;
+  return formatPlantDateFull(dateStr);
 }
 
-export function makeIstDate(dateStr: string, hour = 0, minute = 0, second = 0): Date {
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const utcMs = Date.UTC(y, m - 1, d, hour, minute, second, 0) - IST_OFFSET_MS;
-  return new Date(utcMs);
+export function makeIstDate(
+  dateStr: string,
+  hour = 0,
+  minute = 0,
+  second = 0,
+  plantTimezone?: string | null
+): Date {
+  return makePlantDate(dateStr, hour, minute, second, plantTimezone);
 }
 
-export function getIstDayBounds(dateStr: string): { startUtc: Date; endUtc: Date } {
-  const startUtc = makeIstDate(dateStr, 0, 0, 0);
-  const endUtc = new Date(startUtc.getTime() + 24 * 60 * 60 * 1000 - 1);
-  return { startUtc, endUtc };
+export function getIstDayBounds(
+  dateStr: string,
+  plantTimezone?: string | null
+): { startUtc: Date; endUtc: Date } {
+  return getPlantDayBounds(dateStr, plantTimezone);
 }
 
 export function shiftIstDate(dateStr: string, deltaDays: number): string {
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays, 0, 0, 0));
-  const ny = dt.getUTCFullYear();
-  const nm = dt.getUTCMonth() + 1;
-  const nd = dt.getUTCDate();
-  return `${ny}-${String(nm).padStart(2, "0")}-${String(nd).padStart(2, "0")}`;
+  return shiftPlantDate(dateStr, deltaDays);
 }
 
 export function diffDaysIst(startDateStr: string, endDateStr: string): number {
-  const [sy, sm, sd] = startDateStr.split("-").map(Number);
-  const [ey, em, ed] = endDateStr.split("-").map(Number);
-  const s = Date.UTC(sy, sm - 1, sd);
-  const e = Date.UTC(ey, em - 1, ed);
-  return Math.round((e - s) / 86_400_000);
+  return diffDaysPlant(startDateStr, endDateStr);
 }
 
-export function isDaytimeWindowIst(date: Date): boolean {
-  const { hour, minute } = getIstParts(date);
-  const minutesOfDay = hour * 60 + minute;
-  // 09:00 AM (540) to 04:00 PM (960)
-  return minutesOfDay >= 540 && minutesOfDay <= 960;
+export function isDaytimeWindowIst(
+  date: Date,
+  plantTimezone?: string | null
+): boolean {
+  return isDaytimeWindowPlant(date, plantTimezone);
 }
 
 export interface BillingCycleWindow {
@@ -121,15 +102,16 @@ function formatYmd(year: number, month1to12: number, day: number): string {
 
 export function getBillingCycleWindow(
   resetDay = 3,
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  plantTimezone?: string | null
 ): BillingCycleWindow {
-  const ist = getIstParts(referenceDate);
+  const local = getPlantDateParts(referenceDate, plantTimezone);
   const safeResetDay = Math.min(Math.max(1, Math.round(resetDay)), 28);
 
-  let startYear = ist.year;
-  let startMonth = ist.month;
+  let startYear = local.year;
+  let startMonth = local.month;
 
-  if (ist.day < safeResetDay) {
+  if (local.day < safeResetDay) {
     startMonth -= 1;
     if (startMonth < 1) {
       startMonth = 12;
@@ -161,28 +143,28 @@ export function getBillingCycleWindow(
     nextMonth,
     clampDayOfMonth(nextYear, nextMonth, safeResetDay)
   );
-  const cycleEnd = shiftIstDate(nextCycleStart, -1);
+  const cycleEnd = shiftPlantDate(nextCycleStart, -1);
 
   const previousCycleStart = formatYmd(
     prevYear,
     prevMonth,
     clampDayOfMonth(prevYear, prevMonth, safeResetDay)
   );
-  const previousCycleEnd = shiftIstDate(cycleStart, -1);
+  const previousCycleEnd = shiftPlantDate(cycleStart, -1);
 
-  const totalDays = diffDaysIst(cycleStart, cycleEnd) + 1;
+  const totalDays = diffDaysPlant(cycleStart, cycleEnd) + 1;
   const daysElapsed = Math.min(
     totalDays,
-    Math.max(1, diffDaysIst(cycleStart, ist.dateStr) + 1)
+    Math.max(1, diffDaysPlant(cycleStart, local.dateStr) + 1)
   );
-  const daysRemaining = Math.max(0, diffDaysIst(ist.dateStr, cycleEnd));
+  const daysRemaining = Math.max(0, diffDaysPlant(local.dateStr, cycleEnd));
 
   return {
     cycleStart,
     cycleEnd,
     previousCycleStart,
     previousCycleEnd,
-    todayIst: ist.dateStr,
+    todayIst: local.dateStr,
     daysElapsed,
     totalDays,
     daysRemaining,
@@ -199,15 +181,16 @@ export interface OffsetBillingCycleWindow extends BillingCycleWindow {
 export function getBillingCycleWindowByOffset(
   resetDay = 3,
   cycleOffset = 0,
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  plantTimezone?: string | null
 ): OffsetBillingCycleWindow {
-  const ist = getIstParts(referenceDate);
+  const local = getPlantDateParts(referenceDate, plantTimezone);
   const safeResetDay = Math.min(Math.max(1, Math.round(resetDay)), 28);
   const safeOffset = Math.min(0, Math.round(cycleOffset));
 
-  let startYear = ist.year;
-  let startMonth = ist.month;
-  if (ist.day < safeResetDay) {
+  let startYear = local.year;
+  let startMonth = local.month;
+  if (local.day < safeResetDay) {
     startMonth -= 1;
     if (startMonth < 1) {
       startMonth = 12;
@@ -237,28 +220,28 @@ export function getBillingCycleWindowByOffset(
     nextMonth,
     clampDayOfMonth(nextYear, nextMonth, safeResetDay)
   );
-  const cycleEnd = shiftIstDate(nextCycleStart, -1);
+  const cycleEnd = shiftPlantDate(nextCycleStart, -1);
 
   const previousCycleStart = formatYmd(
     prevYear,
     prevMonth,
     clampDayOfMonth(prevYear, prevMonth, safeResetDay)
   );
-  const previousCycleEnd = shiftIstDate(cycleStart, -1);
+  const previousCycleEnd = shiftPlantDate(cycleStart, -1);
 
-  const totalDays = diffDaysIst(cycleStart, cycleEnd) + 1;
+  const totalDays = diffDaysPlant(cycleStart, cycleEnd) + 1;
   const isCurrentCycle = safeOffset === 0;
   const effectiveEndDate = isCurrentCycle
-    ? ist.dateStr < cycleEnd
-      ? ist.dateStr
+    ? local.dateStr < cycleEnd
+      ? local.dateStr
       : cycleEnd
     : cycleEnd;
 
   const daysElapsed = isCurrentCycle
-    ? Math.min(totalDays, Math.max(1, diffDaysIst(cycleStart, ist.dateStr) + 1))
+    ? Math.min(totalDays, Math.max(1, diffDaysPlant(cycleStart, local.dateStr) + 1))
     : totalDays;
   const daysRemaining = isCurrentCycle
-    ? Math.max(0, diffDaysIst(ist.dateStr, cycleEnd))
+    ? Math.max(0, diffDaysPlant(local.dateStr, cycleEnd))
     : 0;
 
   return {
@@ -266,7 +249,7 @@ export function getBillingCycleWindowByOffset(
     cycleEnd,
     previousCycleStart,
     previousCycleEnd,
-    todayIst: ist.dateStr,
+    todayIst: local.dateStr,
     daysElapsed,
     totalDays,
     daysRemaining,
