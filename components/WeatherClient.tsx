@@ -28,11 +28,9 @@ import {
 } from "lucide-react";
 import { MetricCard } from "@/components/MetricCard";
 import { PageLoader } from "@/components/PageLoader";
-import { AutonomousHourlyReportSection } from "@/components/AutonomousHourlyReportSection";
 import { SmartApplianceAdvisorCard } from "@/components/SmartApplianceAdvisorCard";
 import { PanelCleaningPill } from "@/components/PanelCleaningPill";
 import { LightningSafetyBanner } from "@/components/LightningSafetyBanner";
-import { MonthlyPdfReportTrigger } from "@/components/MonthlyPdfReportTrigger";
 import { useLiveTelemetry } from "@/components/LiveTelemetryProvider";
 import { useAuth } from "@/components/AuthProvider";
 import {
@@ -565,13 +563,13 @@ export default function WeatherAndAiPage() {
           <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-600 dark:text-zinc-300">
             {!isFutureDate && (
               <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-emerald-600" />
-                Actual
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                Actual (W)
               </span>
             )}
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-0.5 w-3 border-t-2 border-dashed border-amber-500" />
-              Predicted
+              <span className="h-0.5 w-3 border-t-2 border-dashed border-slate-400" />
+              Forecast
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-0.5 w-3 bg-sky-500" />
@@ -585,8 +583,8 @@ export default function WeatherAndAiPage() {
             <ComposedChart data={hourlyMerged} margin={{ top: 8, right: 6, left: -12, bottom: 0 }}>
               <defs>
                 <linearGradient id="weatherPredGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#059669" stopOpacity={0.28} />
-                  <stop offset="95%" stopColor="#059669" stopOpacity={0.02} />
+                  <stop offset="5%" stopColor="#f59e0b" stopOpacity={0.28} />
+                  <stop offset="95%" stopColor="#f59e0b" stopOpacity={0.02} />
                 </linearGradient>
               </defs>
               <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.22)" vertical={false} />
@@ -600,10 +598,10 @@ export default function WeatherAndAiPage() {
               />
               <YAxis
                 yAxisId="power"
-                tick={{ fontSize: 10, fill: "#64748B" }}
+                tick={{ fontSize: 10, fill: "#94a3b8" }}
                 tickLine={false}
                 axisLine={false}
-                domain={[0, 5600]}
+                domain={[0, "auto"]}
                 tickFormatter={(v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${v}`)}
               />
               <YAxis
@@ -636,23 +634,23 @@ export default function WeatherAndAiPage() {
                 type="monotone"
                 dataKey="actualPowerW"
                 name="Actual Output"
-                stroke="#059669"
+                stroke="#f59e0b"
                 strokeWidth={2.2}
                 fill="url(#weatherPredGrad)"
                 connectNulls={false}
                 dot={false}
-                activeDot={{ r: 4 }}
+                activeDot={{ r: 4, fill: "#f59e0b" }}
               />
               <Line
                 yAxisId="power"
                 type="monotone"
                 dataKey="predictedPowerW"
                 name="Predicted Output"
-                stroke="#F59E0B"
-                strokeWidth={2}
+                stroke="#94a3b8"
+                strokeWidth={1.8}
                 strokeDasharray="5 4"
                 dot={false}
-                activeDot={{ r: 4 }}
+                activeDot={{ r: 4, fill: "#94a3b8" }}
               />
               <Line
                 yAxisId="pct"
@@ -815,8 +813,7 @@ export default function WeatherAndAiPage() {
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <MonthlyPdfReportTrigger compact />
-            <span className="rounded-full liquid-subcard px-2.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-zinc-300">
+            <span className="rounded-full liquid-subcard px-2.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300">
               {activeModel}
             </span>
           </div>
@@ -905,9 +902,6 @@ export default function WeatherAndAiPage() {
           </button>
         </form>
       </section>
-
-      {/* Autonomous Hourly AI Diagnostic Report */}
-      <AutonomousHourlyReportSection />
     </div>
   );
 }

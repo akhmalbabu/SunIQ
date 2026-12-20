@@ -5,25 +5,26 @@ import { createPortal } from "react-dom";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
-  Activity,
   Bell,
+  CheckCheck,
+  Clock,
   CloudSun,
-  Download,
+  FileText,
   LayoutDashboard,
   Moon,
   ReceiptIndianRupee,
+  RefreshCw,
   Settings,
   Sun,
   X,
-  CheckCheck,
 } from "lucide-react";
 import { BrandLogo } from "./BrandLogo";
-import { LiveStatusBadge } from "./LiveTelemetryProvider";
+import { LiveStatusBadge, useLiveTelemetry } from "./LiveTelemetryProvider";
 import { useAuth } from "./AuthProvider";
 import { useTheme } from "./ThemeProvider";
-import { usePwa } from "./PwaManager";
 import { PlainAlertCard } from "./PlainAlertCard";
 import { useIsMounted } from "@/lib/use-mounted";
+import { getPlantDateParts, resolvePlantTimezone } from "@/lib/timezone";
 import {
   fetchWithClientCache,
   getClientCache,
@@ -52,22 +53,23 @@ interface AlertsPayload {
 interface HeaderSettingsMeta {
   deyeConnected?: boolean;
   plantName?: string;
+  plantTimezone?: string;
 }
 
 const NAV_ITEMS = [
-  { href: "/", label: "Home", icon: LayoutDashboard },
+  { href: "/", label: "Overview", icon: LayoutDashboard },
+  { href: "/reports", label: "Reports", icon: FileText },
   { href: "/weather", label: "Weather", icon: CloudSun },
-  { href: "/over-voltage", label: "Grid", icon: Activity },
-  { href: "/billing", label: "Bill", icon: ReceiptIndianRupee },
+  { href: "/billing", label: "Billing", icon: ReceiptIndianRupee },
   { href: "/settings", label: "Settings", icon: Settings },
-];
+] as const;
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const { theme, toggleTheme } = useTheme();
   const { user, plantName: authPlantName } = useAuth();
+  const { liveData, isSyncing, refreshLive } = useLiveTelemetry();
   const userId = user?.id;
-  const { isInstalled, openInstallModal } = usePwa();
 
   const cachedAlerts = getClientCache<AlertsPayload>(userId, "alerts");
   const cachedSettings = getClientCache<HeaderSettingsMeta>(userId, "settings");
@@ -81,7 +83,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [plantName, setPlantName] = useState(
     cachedSettings?.plantName || authPlantName || "My Solar Plant"
   );
+  const [plantTimezone, setPlantTimezone] = useState<string>(
+    cachedSettings?.plantTimezone || resolvePlantTimezone()
+  );
+  const [clockLabel, setClockLabel] = useState<string>("");
   const mounted = useIsMounted();
+
+  const activeTimezone = resolvePlantTimezone(
+    liveData?.timezone ?? plantTimezone
+  );
+
+  useEffect(() => {
+    if (!mounted) return;
+    const tick = () => {
+      const p = getPlantDateParts(new Date(), activeTimezone);
+      setClockLabel(`${p.time12h} ${p.tzAbbr}`);
+    };
+    tick();
+    const id = window.setInterval(tick, 15_000);
+    return () => window.clearInterval(id);
+  }, [mounted, activeTimezone]);
 
   const loadHeaderState = useCallback(
     async (opts?: { forceAlerts?: boolean }) => {
@@ -126,9 +147,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         if (stJson) {
           setDeyeConnected(Boolean(stJson.deyeConnected));
           if (stJson.plantName) setPlantName(stJson.plantName);
+          if (stJson.plantTimezone) setPlantTimezone(stJson.plantTimezone);
         }
       } catch {
-        // ignore transient poll failures
+        // Keep last header state on transient failure
       }
     },
     [userId]
@@ -184,41 +206,53 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <div className="print:hidden min-h-[100dvh] max-w-full flex flex-col text-slate-900 dark:text-zinc-50 overflow-x-hidden">
-      {/* Top Frosted Glass Sticky Header */}
-      <header className="sticky top-0 z-30 pt-[env(safe-area-inset-top)] border-b border-white/60 dark:border-white/[0.08] bg-white/55 dark:bg-[#060A12]/65 backdrop-blur-2xl">
-        <div className="mx-auto max-w-7xl px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
+    <div className="print:hidden min-h-[100dvh] max-w-full flex flex-col text-slate-900 dark:text-slate-100 overflow-x-hidden">
+      {/* Classic Sticky Header paired with macOS #090d16 titlebar */}
+      <header className="sticky top-0 z-30 pt-[env(safe-area-inset-top)] border-b border-[var(--suniq-border)] bg-[var(--suniq-header)] backdrop-blur-xl">
+        <div className="mx-auto max-w-7xl px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4 min-w-0">
           <Link href="/" className="min-w-0 shrink-0 liquid-press">
             <BrandLogo variant="full" size="sm" subtitle={plantName} />
           </Link>
 
-          {/* Desktop Liquid Glass Pill Navigation */}
+          {/* Desktop Tab Navigation */}
           <nav
             aria-label="Primary Navigation"
-            className="hidden md:flex items-center gap-1 rounded-2xl liquid-card p-1"
+            className="hidden md:flex items-center gap-1 rounded-xl liquid-subcard p-1"
           >
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
-              const active = pathname === item.href;
+              const active =
+                pathname === item.href ||
+                (item.href === "/" && pathname === "/over-voltage");
               return (
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`liquid-press inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium ${
+                  className={`liquid-press inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
                     active
-                      ? "bg-emerald-600/95 text-white shadow-[0_2px_10px_rgba(5,150,105,0.35),inset_0_1px_0_rgba(255,255,255,0.3)]"
-                      : "text-slate-600 hover:text-slate-900 hover:bg-black/[0.04] dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-white/[0.06]"
+                      ? "bg-emerald-600 text-white"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-black/[0.04] dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-white/[0.06]"
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
                   {item.label}
                 </Link>
               );
             })}
           </nav>
 
-          {/* Right Action Controls */}
+          {/* Right Status & Action Controls */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {mounted && clockLabel && (
+              <span
+                className="hidden lg:inline-flex items-center gap-1 rounded-lg liquid-subcard px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap"
+                title={`Plant timezone: ${activeTimezone}`}
+              >
+                <Clock className="h-3 w-3 text-slate-400 shrink-0" />
+                {clockLabel}
+              </span>
+            )}
+
             <span className="hidden sm:inline-flex">
               <LiveStatusBadge fallbackConnected={deyeConnected} />
             </span>
@@ -226,19 +260,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <LiveStatusBadge compact fallbackConnected={deyeConnected} />
             </span>
 
-            {!isInstalled && (
-              <button
-                type="button"
-                onClick={openInstallModal}
-                className="liquid-press inline-flex items-center gap-1.5 rounded-xl liquid-subcard px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200"
-                title="Install App"
-              >
-                <Download className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span className="hidden sm:inline">Install</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => void refreshLive()}
+              disabled={isSyncing}
+              aria-label="Sync now"
+              title="Sync live inverter data"
+              className="liquid-press inline-flex items-center justify-center rounded-lg liquid-subcard h-8 w-8 text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin text-emerald-500" : ""}`}
+              />
+            </button>
 
-            {/* In-App Notification Bell */}
             <button
               type="button"
               onClick={() => {
@@ -246,9 +280,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 setAlertsOpen(true);
               }}
               aria-label="Notifications"
-              className="liquid-press relative inline-flex items-center justify-center rounded-xl liquid-subcard h-8 w-8 text-slate-700 dark:text-zinc-200"
+              title="System alerts"
+              className="liquid-press relative inline-flex items-center justify-center rounded-lg liquid-subcard h-8 w-8 text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
             >
-              <Bell className="h-4 w-4" />
+              <Bell className="h-3.5 w-3.5" />
               {unreadCount > 0 && (
                 <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-bold text-white tabular-nums">
                   {unreadCount > 9 ? "9+" : unreadCount}
@@ -256,48 +291,50 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               )}
             </button>
 
-            {/* Light / Dark Theme Toggle */}
             <button
               type="button"
               onClick={toggleTheme}
               aria-label="Toggle Theme"
-              className="liquid-press inline-flex items-center justify-center rounded-xl liquid-subcard h-8 w-8 text-slate-700 dark:text-zinc-200"
+              title="Toggle light/dark theme"
+              className="liquid-press inline-flex items-center justify-center rounded-lg liquid-subcard h-8 w-8 text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
             >
               {theme === "dark" ? (
-                <Sun className="h-4 w-4 text-amber-400" />
+                <Sun className="h-3.5 w-3.5 text-amber-400" />
               ) : (
-                <Moon className="h-4 w-4 text-slate-600" />
+                <Moon className="h-3.5 w-3.5 text-slate-600" />
               )}
             </button>
           </div>
         </div>
       </header>
 
-      {/* Main Content Container with floating dock clearance */}
-      <main className="flex-1 mx-auto w-full min-w-0 max-w-7xl px-3 sm:px-6 pt-3 sm:pt-5 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8">
+      {/* Main Content */}
+      <main className="flex-1 mx-auto w-full min-w-0 max-w-7xl px-3 sm:px-6 pt-4 sm:pt-6 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-8">
         {children}
       </main>
 
-      {/* Mobile Floating Liquid Glass 1-Word Pill Bar (< 768px) */}
+      {/* Mobile / Narrow Window Bottom Navigation */}
       <nav
         aria-label="Mobile Navigation"
         className="md:hidden fixed bottom-0 inset-x-0 z-40 pointer-events-none px-3 pb-[calc(0.5rem+env(safe-area-inset-bottom))]"
       >
-        <div className="liquid-floating-nav pointer-events-auto mx-auto max-w-md rounded-2xl backdrop-blur-2xl grid grid-cols-5 p-1">
+        <div className="liquid-floating-nav pointer-events-auto mx-auto max-w-md rounded-xl grid grid-cols-5 p-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const active = pathname === item.href;
+            const active =
+              pathname === item.href ||
+              (item.href === "/" && pathname === "/over-voltage");
             return (
               <Link
                 key={item.href}
                 href={item.href}
-                className={`liquid-press flex flex-col items-center justify-center gap-0.5 rounded-xl py-2 px-1 text-[10px] font-medium tracking-tight truncate min-w-0 ${
+                className={`liquid-press flex flex-col items-center justify-center gap-0.5 rounded-lg py-2 px-1 text-[10px] font-medium tracking-tight truncate min-w-0 ${
                   active
-                    ? "bg-emerald-600/95 text-white shadow-[0_2px_10px_rgba(5,150,105,0.35),inset_0_1px_0_rgba(255,255,255,0.3)]"
-                    : "text-slate-600 dark:text-zinc-400"
+                    ? "bg-emerald-600 text-white"
+                    : "text-slate-600 dark:text-slate-400"
                 }`}
               >
-                <Icon className={`h-4 w-4 shrink-0 ${active ? "stroke-[2.25]" : ""}`} />
+                <Icon className="h-4 w-4 shrink-0" />
                 <span className="truncate max-w-full">{item.label}</span>
               </Link>
             );
@@ -305,26 +342,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </nav>
 
-      {/* In-App Alert Center Portal Drawer */}
+      {/* Alerts Drawer */}
       {mounted &&
         alertsOpen &&
         createPortal(
           <div
             role="dialog"
             aria-modal="true"
-            aria-label="Alerts"
-            className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-md flex items-end sm:items-center justify-center p-4"
+            aria-label="System Alerts"
+            className="fixed inset-0 z-[100] bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-4"
             onClick={() => setAlertsOpen(false)}
           >
             <div
-              className="w-full max-w-lg max-h-[85vh] flex flex-col rounded-2xl liquid-card overflow-hidden"
+              className="w-full max-w-lg max-h-[85vh] flex flex-col rounded-xl liquid-card overflow-hidden"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="flex items-center justify-between gap-3 border-b border-white/40 dark:border-white/[0.08] px-4 py-3.5">
+              <div className="flex items-center justify-between gap-3 border-b border-[var(--suniq-border)] px-4 py-3.5">
                 <div className="flex items-center gap-2">
                   <Bell className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-50">
-                    Alerts
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-50">
+                    System Alerts
                   </h2>
                   {unreadCount > 0 && (
                     <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-semibold text-white tabular-nums">
@@ -338,16 +375,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     <button
                       type="button"
                       onClick={markAllRead}
-                      className="liquid-press inline-flex items-center gap-1 rounded-xl px-2.5 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10"
+                      className="liquid-press inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10"
                     >
                       <CheckCheck className="h-3.5 w-3.5" />
-                      Clear
+                      Mark all read
                     </button>
                   )}
                   <button
                     type="button"
                     onClick={() => setAlertsOpen(false)}
-                    className="liquid-press rounded-xl p-1.5 text-slate-500 hover:bg-black/5 dark:text-zinc-400 dark:hover:bg-white/10"
+                    className="liquid-press rounded-lg p-1.5 text-slate-500 hover:bg-black/5 dark:text-slate-400 dark:hover:bg-white/10"
                     aria-label="Close alerts"
                   >
                     <X className="h-4 w-4" />
@@ -357,8 +394,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
               <div className="overflow-y-auto p-3.5 space-y-2.5">
                 {alerts.length === 0 ? (
-                  <div className="rounded-xl liquid-subcard p-6 text-center text-xs text-slate-500 dark:text-zinc-400">
-                    No alerts logged.
+                  <div className="rounded-lg liquid-subcard p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                    No active alerts. Your solar system is running normally.
                   </div>
                 ) : (
                   alerts.map((al) => (

@@ -28,6 +28,9 @@ prisma/*.db*
 # misc
 .DS_Store
 *.pem
+*.dmg
+SunIQ-macOS/
+DerivedData/
 
 # env files (track .env.example only)
 .env*

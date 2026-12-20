@@ -1,13 +1,13 @@
 {
   "name": "SunIQ",
   "short_name": "SunIQ",
-  "description": "Smart Single-Phase On-Grid Solar PV monitoring, weather prediction, 264V grid diagnostics, and KSEB net-metering assistant.",
+  "description": "Smart solar PV monitoring, location-aware weather forecasts, grid voltage diagnostics, and net-metering billing.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#060A12",
-  "theme_color": "#060A12",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
   "icons": [
     {
       "src": "/icon-192.png",

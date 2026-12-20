@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   Activity,
   ArrowLeft,
@@ -8,31 +9,22 @@ import {
   Calendar,
   ChevronDown,
   ChevronUp,
-  CloudSun,
   Cpu,
-  IndianRupee,
   RefreshCw,
   Sun,
-  TrendingUp,
   Wifi,
   Zap,
 } from "lucide-react";
 import { MetricCard } from "@/components/MetricCard";
-import { PageLoader } from "@/components/PageLoader";
-import { PowerFlowCard } from "@/components/PowerFlowCard";
-import {
-  Solar3DSettingsSection,
-  type PanelLayoutSyncStatus,
-} from "@/components/Solar3DSettingsSection";
-import { AnalysisSection } from "@/components/AnalysisSection";
-import { EnvironmentalBenefitsSection } from "@/components/EnvironmentalBenefitsSection";
-import { SmartApplianceAdvisorCard } from "@/components/SmartApplianceAdvisorCard";
-import { PanelCleaningPill } from "@/components/PanelCleaningPill";
-import { LightningSafetyBanner } from "@/components/LightningSafetyBanner";
 import {
   CombinedChartPoint,
   CombinedSolarChart,
 } from "@/components/CombinedSolarChart";
+import { PowerFlowCard } from "@/components/PowerFlowCard";
+import { LightningSafetyBanner } from "@/components/LightningSafetyBanner";
+import { PanelCleaningPill } from "@/components/PanelCleaningPill";
+import { AutonomousHourlyReportSection } from "@/components/AutonomousHourlyReportSection";
+import { PageLoader } from "@/components/PageLoader";
 import { useLiveTelemetry } from "@/components/LiveTelemetryProvider";
 import { useAuth } from "@/components/AuthProvider";
 import {
@@ -43,26 +35,31 @@ import {
 } from "@/lib/client-cache";
 import { mergeLivePointChronological } from "@/lib/live-chart-merge";
 import {
-  PanelLayoutPreferences,
-  loadStoredPanelLayoutPrefs,
-  sanitizePanelLayoutPrefs,
-  saveStoredPanelLayoutPrefs,
-} from "@/lib/solar-3d-config";
-import {
-  calculateSolarPosition,
-  dateStrToDayOfYear,
-  dayOfYearToDateStr,
-  resolvePlantCoordinates,
-  resolveSunWindow,
-  type SunWindowBounds,
-} from "@/lib/sun-astronomy";
-import type { PanelCleaningStatus } from "@/lib/smart-features";
-import type { ShadowProfilerResult } from "@/lib/shadow-profiler";
-import type {
-  HourlySolarWeather,
-  WeatherStormAlert,
-} from "@/lib/weather-service";
+  computeSolarDayProgress,
+  roundTo,
+  wattsToKw,
+} from "@/lib/solarCalculations";
 import { getIstParts, shiftIstDate } from "@/lib/time";
+import type { SunWindowBounds } from "@/lib/sun-astronomy";
+import type { WeatherStormAlert } from "@/lib/weather-service";
+import type { PanelCleaningStatus } from "@/lib/smart-features";
+
+interface DashboardSummary {
+  solarKw: number;
+  todayKwh: number;
+  targetKwh: number;
+  acVoltage: number;
+  acCurrent: number;
+  pvVoltage: number;
+  pvCurrent: number;
+  voltageLimit: number;
+  isVoltageAlert: boolean;
+  status: string;
+  solarProgress: number;
+  timezone: string;
+  localDate: string;
+  localTime: string;
+}
 
 interface DashboardSnapshot {
   powerFlow: {
@@ -75,19 +72,11 @@ interface DashboardSnapshot {
     importPowerW: number;
     lastUpdated12h: string;
   };
-  environmental: {
-    lifetimeTotalKwh: number;
-    co2AvoidedKg: number;
-    treesPlanted: number;
-    coalSavedKg: number;
-  };
   navigation: {
     selectedDate: string;
     todayDate: string;
     isToday: boolean;
     selectedDateLabel: string;
-    plantStartDate: string | null;
-    totalSyncedDays: number;
     timezone?: string;
     tzAbbr?: string;
     localTime?: string;
@@ -96,38 +85,27 @@ interface DashboardSnapshot {
     plantName: string;
     capacityKw: number;
     deyeConnected: boolean;
-    latitude?: number;
-    longitude?: number;
     plantTimezone?: string;
-    panelLayoutConfig?: PanelLayoutPreferences;
-    efficiencyCalFactor: number;
+    voltageNominal: number;
     voltageWarning: number;
     voltageThreshold: number;
     externalCtInstalled?: boolean;
     stationId: string | null;
     inverterSn: string | null;
-    loggerSn: string | null;
-    plantStartDate: string | null;
-    lifetimeTotalKwh: number;
     lastSyncedLabel: string;
   };
   weather?: {
-    location?: {
-      latitude?: number;
-      longitude?: number;
-    };
-    todayAvgCloudCoverPct?: number;
     todaySunWindow?: Partial<SunWindowBounds> & {
-      sunriseIso?: string;
-      sunsetIso?: string;
+      sunrise12h?: string;
+      sunset12h?: string;
+      sunriseMinute?: number;
+      sunsetMinute?: number;
       startHour?: number;
       endHour?: number;
     };
     stormAlert?: WeatherStormAlert;
-    todayHourly?: HourlySolarWeather[];
   };
   panelCleaning?: PanelCleaningStatus;
-  shadowProfile?: ShadowProfilerResult;
   hourlyAiStatus?: {
     currentHourSlot: number;
     startHour: number;
@@ -140,52 +118,34 @@ interface DashboardSnapshot {
       livePowerW: number;
       dcInputW?: number;
       efficiencyPct?: number;
-      homeLoadW?: number | null;
       liveStatus: string;
-      hasLiveReading?: boolean;
+      hasLiveReading: boolean;
       isGenerating: boolean;
       dayEnergyKwh: number;
       todayPeakPowerW: number;
       todayPredictedKwh: number;
-      todayAvgCloudCoverPct: number;
       todayPeakWindow12h: string;
     };
+    summary?: DashboardSummary;
     row2: {
       gridVoltageV: number;
       gridCurrentA: number;
       voltageStatus: {
         level: "normal" | "warning" | "overvoltage";
-        label: string;
-        shortLabel: string;
         textColorClass: string;
       };
       todayPeakVoltageV: number;
       dcVoltageV: number;
       dcCurrentA: number;
-      todayPeakDcV: number;
-      todayPeakDcA: number;
       acVoltageV: number;
       acCurrentA: number;
-      todayPeakAcA: number;
     };
     row3: {
       thisMonthProductionKwh: number;
       thisMonthPredictedKwh: number;
-      thisYearProductionKwh: number;
       selectedMonthLabel: string;
-      selectedYearLabel: string;
-      elapsedMonthDays: number;
-      daysInMonth: number;
     };
     chartSeries: CombinedChartPoint[];
-    row5: {
-      todaySavedInr: number;
-      dayEnergyKwh: number;
-      thisMonthSavedInr: number;
-      thisYearSavedInr: number;
-      totalSavedInr: number;
-      lifetimeAnchorKwh: number;
-    };
     technicalDetails: {
       pv1VoltageV: number;
       pv1CurrentA: number;
@@ -196,20 +156,8 @@ interface DashboardSnapshot {
       gridFrequencyHz: number;
       loggerSignalPct: number;
       lastReadingTime12h: string;
-      rawJson: string | null;
     };
   };
-}
-
-function formatInr(val: number): string {
-  return `₹${Math.round(val).toLocaleString("en-IN")}`;
-}
-
-function formatLivePower(watts: number): string {
-  if (watts >= 1000) {
-    return `${(watts / 1000).toFixed(2)} kW`;
-  }
-  return `${Math.round(watts).toLocaleString("en-IN")} W`;
 }
 
 export default function OverviewClient() {
@@ -223,227 +171,39 @@ export default function OverviewClient() {
     `dashboard:${initialSavedDate ?? "today"}`
   );
 
-  const [data, setData] = useState<DashboardSnapshot | null>(initialCachedSnapshot);
+  const [data, setData] = useState<DashboardSnapshot | null>(
+    initialCachedSnapshot
+  );
   const selectedDateRef = useRef<string | null>(
     initialSavedDate ?? initialCachedSnapshot?.navigation.selectedDate ?? null
   );
   const triggeredAiHoursRef = useRef<Set<string>>(new Set());
   const [loading, setLoading] = useState(!initialCachedSnapshot);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [dateBusy, setDateBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [techOpen, setTechOpen] = useState(false);
-  const [rawOpen, setRawOpen] = useState(false);
-  const [showShadowProfile, setShowShadowProfile] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
 
-  const activePlantTz =
+  const activePlantTz: string | undefined =
     data?.config?.plantTimezone ??
     data?.navigation?.timezone ??
     initialCachedSnapshot?.config?.plantTimezone ??
     initialCachedSnapshot?.navigation?.timezone ??
     undefined;
 
-  // Shared state synchronizing top seamless 3D hero with bottom collapsible 3D Settings card
-  const [liveIst, setLiveIst] = useState(() => getIstParts(new Date(), activePlantTz));
-  const [simMode, setSimMode] = useState(false);
-  const [simMinute, setSimMinute] = useState(() => {
-    const p = getIstParts(new Date(), activePlantTz);
-    return p.hour * 60 + p.minute;
-  });
-  const [simDoy, setSimDoy] = useState(() =>
-    dateStrToDayOfYear(getIstParts(new Date(), activePlantTz).dateStr)
-  );
-  const [panelPrefs, setPanelPrefs] = useState<PanelLayoutPreferences>(() => {
-    if (initialCachedSnapshot?.config?.panelLayoutConfig) {
-      return sanitizePanelLayoutPrefs(
-        initialCachedSnapshot.config.panelLayoutConfig
-      );
-    }
-    return loadStoredPanelLayoutPrefs(userId);
-  });
-  const [layoutSyncStatus, setLayoutSyncStatus] =
-    useState<PanelLayoutSyncStatus>("synced");
-  const layoutRevisionRef = useRef(0);
-  const pendingLayoutRef = useRef(false);
-  const saveLayoutTimerRef = useRef<number | null>(null);
-  const panelPrefsRef = useRef(panelPrefs);
-  useEffect(() => {
-    panelPrefsRef.current = panelPrefs;
-  }, [panelPrefs]);
-
-  useEffect(() => {
-    if (simMode) return;
-    const tick = () => setLiveIst(getIstParts(new Date(), activePlantTz));
-    tick();
-    const timer = window.setInterval(tick, 30_000);
-    return () => window.clearInterval(timer);
-  }, [simMode, activePlantTz]);
-
-  const persistPanelLayoutToServer = useCallback(
-    async (prefsToSave: PanelLayoutPreferences, rev: number) => {
-      if (!userId) return;
-      const sanitized = sanitizePanelLayoutPrefs(prefsToSave);
-      setLayoutSyncStatus("saving");
-      try {
-        const res = await fetch("/api/settings", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          cache: "no-store",
-          body: JSON.stringify({ panelLayoutConfig: sanitized }),
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const json = (await res.json()) as {
-          panelLayoutConfig?: PanelLayoutPreferences;
-        };
-        const confirmed = json.panelLayoutConfig
-          ? sanitizePanelLayoutPrefs(json.panelLayoutConfig)
-          : sanitized;
-
-        if (layoutRevisionRef.current === rev) {
-          pendingLayoutRef.current = false;
-          saveStoredPanelLayoutPrefs(confirmed, userId);
-          setPanelPrefs(confirmed);
-          setLayoutSyncStatus("synced");
-        }
-
-        setData((prev) => {
-          if (!prev) return prev;
-          const updated: DashboardSnapshot = {
-            ...prev,
-            config: { ...prev.config, panelLayoutConfig: confirmed },
-          };
-          setClientCache(
-            userId,
-            `dashboard:${prev.navigation.selectedDate}`,
-            updated
-          );
-          if (prev.navigation.isToday) {
-            setClientCache(userId, "dashboard:today", updated);
-          }
-          return updated;
-        });
-      } catch {
-        if (layoutRevisionRef.current === rev) {
-          setLayoutSyncStatus("error");
-        }
-      }
-    },
-    [userId]
-  );
-
-  const handleUpdatePanelLayout = useCallback(
-    (nextRaw: PanelLayoutPreferences) => {
-      const next = sanitizePanelLayoutPrefs(nextRaw);
-      const rev = ++layoutRevisionRef.current;
-      pendingLayoutRef.current = true;
-      setPanelPrefs(next);
-      saveStoredPanelLayoutPrefs(next, userId);
-      setLayoutSyncStatus("saving");
-
-      if (saveLayoutTimerRef.current !== null) {
-        window.clearTimeout(saveLayoutTimerRef.current);
-      }
-      saveLayoutTimerRef.current = window.setTimeout(() => {
-        saveLayoutTimerRef.current = null;
-        void persistPanelLayoutToServer(next, rev);
-      }, 280);
-    },
-    [persistPanelLayoutToServer, userId]
-  );
-
-  const handleSavePanelLayoutNow = useCallback(() => {
-    if (saveLayoutTimerRef.current !== null) {
-      window.clearTimeout(saveLayoutTimerRef.current);
-      saveLayoutTimerRef.current = null;
-    }
-    const rev = ++layoutRevisionRef.current;
-    pendingLayoutRef.current = true;
-    const current = sanitizePanelLayoutPrefs(panelPrefsRef.current);
-    saveStoredPanelLayoutPrefs(current, userId);
-    void persistPanelLayoutToServer(current, rev);
-  }, [persistPanelLayoutToServer, userId]);
-
-  // Sync saved panel layout from user's database account on load & tab focus/visibility
-  useEffect(() => {
-    if (!userId) return;
-    let cancelled = false;
-
-    const syncFromAccount = () => {
-      if (pendingLayoutRef.current) return;
-      void fetch("/api/settings", { cache: "no-store" })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((json: { panelLayoutConfig?: PanelLayoutPreferences } | null) => {
-          if (
-            cancelled ||
-            !json?.panelLayoutConfig ||
-            pendingLayoutRef.current
-          ) {
-            return;
-          }
-          const dbLayout = sanitizePanelLayoutPrefs(json.panelLayoutConfig);
-          saveStoredPanelLayoutPrefs(dbLayout, userId);
-          setPanelPrefs(dbLayout);
-          setLayoutSyncStatus("synced");
-          setData((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  config: { ...prev.config, panelLayoutConfig: dbLayout },
-                }
-              : prev
-          );
-        })
-        .catch(() => undefined);
-    };
-
-    syncFromAccount();
-    const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === "visible") {
-        syncFromAccount();
-      }
-    };
-    window.addEventListener("focus", handleVisibilityOrFocus);
-    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("focus", handleVisibilityOrFocus);
-      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
-    };
-  }, [userId]);
-
-  // Flush any pending debounced panel layout edit cleanly if component unmounts
-  useEffect(() => {
-    return () => {
-      if (saveLayoutTimerRef.current !== null) {
-        window.clearTimeout(saveLayoutTimerRef.current);
-        saveLayoutTimerRef.current = null;
-        void fetch("/api/settings", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          keepalive: true,
-          body: JSON.stringify({
-            panelLayoutConfig: sanitizePanelLayoutPrefs(panelPrefsRef.current),
-          }),
-        }).catch(() => undefined);
-      }
-    };
-  }, []);
-
-  const handleReset3DLive = useCallback(() => {
-    const now = getIstParts(new Date(), activePlantTz);
-    setLiveIst(now);
-    setSimMinute(now.hour * 60 + now.minute);
-    setSimDoy(dateStrToDayOfYear(now.dateStr));
-    setSimMode(false);
-  }, [activePlantTz]);
-
   const fetchDashboard = useCallback(
-    async (opts?: { targetDate?: string | null; forceRefresh?: boolean; isDateSwitch?: boolean }) => {
+    async (opts?: {
+      targetDate?: string | null;
+      forceRefresh?: boolean;
+      isDateSwitch?: boolean;
+    }) => {
       try {
+        setLoadError(null);
         const dt = opts?.targetDate ?? selectedDateRef.current;
         const cacheKey = `dashboard:${dt ?? "today"}`;
-        const cached = !opts?.forceRefresh ? getClientCache<DashboardSnapshot>(userId, cacheKey) : null;
+        const cached = !opts?.forceRefresh
+          ? getClientCache<DashboardSnapshot>(userId, cacheKey)
+          : null;
         if (cached && opts?.isDateSwitch) {
           setData(cached);
         }
@@ -465,28 +225,20 @@ export default function OverviewClient() {
             const res = await fetch(url, { cache: "no-store" });
             if (!res.ok) return null;
             return (await res.json()) as DashboardSnapshot;
-          }
+          },
+          { force: Boolean(opts?.forceRefresh) }
         );
 
         if (json) {
+          setData(json);
           selectedDateRef.current = json.navigation.selectedDate;
           setClientCache(userId, "ui:overview:date", json.navigation.selectedDate);
-          setClientCache(userId, `dashboard:${json.navigation.selectedDate}`, json);
-          if (json.navigation.isToday) {
-            setClientCache(userId, "dashboard:today", json);
-          }
-          if (json.config?.panelLayoutConfig && !pendingLayoutRef.current) {
-            const dbLayout = sanitizePanelLayoutPrefs(
-              json.config.panelLayoutConfig
-            );
-            saveStoredPanelLayoutPrefs(dbLayout, userId);
-            setPanelPrefs(dbLayout);
-            setLayoutSyncStatus("synced");
-          }
-          setData(json);
+        } else if (!data && !cached) {
+          setLoadError("Unable to load solar telemetry right now.");
         }
-        if (opts?.forceRefresh) {
-          void refreshLive();
+      } catch {
+        if (!data) {
+          setLoadError("Network error while loading solar data.");
         }
       } finally {
         setLoading(false);
@@ -494,29 +246,30 @@ export default function OverviewClient() {
         setRefreshing(false);
       }
     },
-    [refreshLive, userId]
+    [userId, data]
   );
 
   useEffect(() => {
-    void fetchDashboard({ forceRefresh: false });
+    void fetchDashboard();
     const interval = setInterval(() => {
       if (document.visibilityState === "visible") {
-        void fetchDashboard({ forceRefresh: false });
+        void fetchDashboard();
       }
     }, 60_000);
     return () => clearInterval(interval);
-  }, [fetchDashboard]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId]);
 
-  // Background auto-trigger for Hourly AI during live sunrise–sunset hours when un-generated
+  // Background auto-trigger for Hourly AI during plant daylight hours
   useEffect(() => {
     if (!data || !data.navigation.isToday || !data.hourlyAiStatus) return;
     const { currentHourSlot, startHour, endHour, hasCurrentHourReport } =
       data.hourlyAiStatus;
 
-    const nowIst = getIstParts(new Date(), activePlantTz);
+    const nowPlant = getIstParts(new Date(), activePlantTz);
     if (
-      nowIst.dateStr !== data.navigation.todayDate ||
-      nowIst.hour !== currentHourSlot
+      nowPlant.dateStr !== data.navigation.todayDate ||
+      nowPlant.hour !== currentHourSlot
     ) {
       return;
     }
@@ -540,7 +293,7 @@ export default function OverviewClient() {
       }
       window.sessionStorage.setItem(storageKey, "1");
     } catch {
-      // Ignore sessionStorage availability issues
+      // Ignore storage access errors
     }
     triggeredAiHoursRef.current.add(dedupKey);
 
@@ -552,14 +305,12 @@ export default function OverviewClient() {
           invalidateClientCache(userId, "dashboard:");
         }
       })
-      .catch(() => {
-        // Non-blocking background trigger
-      });
+      .catch(() => undefined);
 
     return () => {
       cancelled = true;
     };
-  }, [data, userId]);
+  }, [data, userId, activePlantTz]);
 
   const handleStepDay = (deltaDays: number) => {
     if (!data) return;
@@ -570,94 +321,136 @@ export default function OverviewClient() {
     void fetchDashboard({ targetDate: nextDate, isDateSwitch: true });
   };
 
-  if (loading || !data) {
+  const handleManualSync = async () => {
+    await Promise.all([
+      fetchDashboard({ forceRefresh: true }),
+      refreshLive(),
+    ]);
+  };
+
+  if (loading && !data) {
     return <PageLoader cards={6} />;
   }
 
+  if (!data) {
+    return (
+      <div className="rounded-xl liquid-card p-8 text-center space-y-3">
+        <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+          {loadError || "No solar plant data available yet."}
+        </p>
+        <button
+          type="button"
+          onClick={() => void handleManualSync()}
+          className="liquid-press inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-4 py-2"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          Retry
+        </button>
+      </div>
+    );
+  }
+
   const { navigation, config, overview } = data;
-  const liveOverlay = liveData && liveData.ok && !liveData.stale ? liveData : null;
+  const { row1, row2, row3, technicalDetails } = overview;
   const isToday = navigation.isToday;
+  const liveOverlay = isToday && liveData && liveData.ok ? liveData : null;
 
-  const effectivePowerFlow = liveOverlay ? liveOverlay.powerFlow : data.powerFlow;
-  const row1 = liveOverlay
-    ? {
-        ...overview.row1,
-        externalCtInstalled: liveOverlay.metrics.externalCtInstalled,
-        livePowerW: liveOverlay.metrics.generationPowerW,
-        dcInputW: liveOverlay.metrics.dcInputW,
-        efficiencyPct: liveOverlay.metrics.efficiencyPct,
-        homeLoadW: liveOverlay.metrics.consumptionPowerW,
-        liveStatus: liveOverlay.metrics.liveStatus,
-        hasLiveReading: true,
-        isGenerating: liveOverlay.metrics.isGenerating,
-        dayEnergyKwh: isToday
-          ? Math.max(overview.row1.dayEnergyKwh, liveOverlay.metrics.todayKwh)
-          : overview.row1.dayEnergyKwh,
-        todayPeakPowerW: isToday
-          ? Math.max(overview.row1.todayPeakPowerW, liveOverlay.metrics.generationPowerW)
-          : overview.row1.todayPeakPowerW,
-      }
-    : overview.row1;
+  // Compute display figures directly from unified telemetry
+  const powerW = liveOverlay
+    ? liveOverlay.metrics.generationPowerW
+    : row1.livePowerW;
+  const solarKw = wattsToKw(powerW);
+  const dcInputW = liveOverlay
+    ? liveOverlay.metrics.dcInputW
+    : row1.dcInputW ?? 0;
+  const effPct = liveOverlay
+    ? liveOverlay.metrics.efficiencyPct
+    : row1.efficiencyPct ?? technicalDetails.efficiencyPct;
 
-  const row2 = liveOverlay
-    ? {
-        ...overview.row2,
-        gridVoltageV: liveOverlay.metrics.gridVoltageV,
-        gridCurrentA: liveOverlay.metrics.gridCurrentA,
-        voltageStatus: liveOverlay.metrics.voltageStatus,
-        todayPeakVoltageV: Math.max(
-          overview.row2.todayPeakVoltageV,
-          liveOverlay.metrics.gridVoltageV
-        ),
-        dcVoltageV: liveOverlay.metrics.dcVoltageV,
-        dcCurrentA: liveOverlay.metrics.dcCurrentA,
-        todayPeakDcV: Math.max(overview.row2.todayPeakDcV, liveOverlay.metrics.dcVoltageV),
-        todayPeakDcA: Math.max(overview.row2.todayPeakDcA, liveOverlay.metrics.dcCurrentA),
-        acVoltageV: liveOverlay.metrics.acVoltageV,
-        acCurrentA: liveOverlay.metrics.acCurrentA,
-        todayPeakAcA: Math.max(overview.row2.todayPeakAcA, liveOverlay.metrics.acCurrentA),
-      }
-    : overview.row2;
+  const todayKwh = isToday
+    ? roundTo(
+        liveOverlay ? liveOverlay.metrics.todayKwh : overview.summary?.todayKwh ?? row1.dayEnergyKwh,
+        2
+      )
+    : roundTo(row1.dayEnergyKwh, 2);
+  const targetKwh = roundTo(
+    overview.summary?.targetKwh ?? row1.todayPredictedKwh,
+    2
+  );
+  const yieldPct =
+    targetKwh > 0 ? Math.min(100, Math.round((todayKwh / targetKwh) * 100)) : 0;
 
-  const row3 = overview.row3;
-  const row5 = overview.row5;
+  const acVoltage = roundTo(
+    liveOverlay ? liveOverlay.metrics.gridVoltageV : overview.summary?.acVoltage ?? row2.gridVoltageV,
+    1
+  );
+  const acCurrent = roundTo(
+    liveOverlay
+      ? liveOverlay.metrics.acCurrentA > 0
+        ? liveOverlay.metrics.acCurrentA
+        : liveOverlay.metrics.gridCurrentA
+      : overview.summary?.acCurrent ?? row2.acCurrentA,
+    2
+  );
+  const pvVoltage = roundTo(
+    liveOverlay ? liveOverlay.metrics.dcVoltageV : overview.summary?.pvVoltage ?? row2.dcVoltageV,
+    1
+  );
+  const pvCurrent = roundTo(
+    liveOverlay ? liveOverlay.metrics.dcCurrentA : overview.summary?.pvCurrent ?? row2.dcCurrentA,
+    2
+  );
+  const voltageLimit = roundTo(
+    overview.summary?.voltageLimit ?? config.voltageThreshold,
+    1
+  );
+  const isVoltageAlert = acVoltage > 0 && acVoltage >= voltageLimit;
 
-  const chartSunWin =
-    typeof data.weather?.todaySunWindow?.startHour === "number" &&
-    typeof data.weather?.todaySunWindow?.endHour === "number"
-      ? {
-          startHour: data.weather.todaySunWindow.startHour,
-          endHour: data.weather.todaySunWindow.endHour,
-        }
-      : resolveSunWindow({
-          sunriseIso: data.weather?.todaySunWindow?.sunriseIso,
-          sunsetIso: data.weather?.todaySunWindow?.sunsetIso,
-          ...resolvePlantCoordinates(
-            config.latitude ?? data.weather?.location?.latitude,
-            config.longitude ?? data.weather?.location?.longitude
-          ),
-          dateStr: navigation.selectedDate,
-        });
-  const chartStartMinute = Math.max(0, chartSunWin.startHour * 60);
-  const chartEndMinute = Math.min(23 * 60 + 59, chartSunWin.endHour * 60);
+  const monthProgressPct =
+    row3.thisMonthPredictedKwh > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (row3.thisMonthProductionKwh / row3.thisMonthPredictedKwh) * 100
+          )
+        )
+      : 0;
+
+  const isGenerating = powerW >= 25;
+  const isStale = Boolean(liveOverlay?.stale);
+  const displayStatus = isVoltageAlert
+    ? "Alert"
+    : isStale
+    ? "Stale"
+    : liveOverlay
+    ? liveOverlay.metrics.liveStatus
+    : row1.liveStatus;
+
+  const plantParts = getIstParts(new Date(), activePlantTz);
+  const solarProgress = computeSolarDayProgress({
+    plantTimezone: activePlantTz,
+    sunriseMinute: data.weather?.todaySunWindow?.sunriseMinute,
+    sunsetMinute: data.weather?.todaySunWindow?.sunsetMinute,
+  });
 
   const chartSeries =
     isToday && liveOverlay && liveOverlay.dateStr === navigation.selectedDate
       ? mergeLivePointChronological(
           overview.chartSeries,
           liveOverlay.minuteKey,
-          chartStartMinute,
-          chartEndMinute,
-          ({ prev, next }) => ({
+          data.weather?.todaySunWindow?.startHour
+            ? data.weather.todaySunWindow.startHour * 60
+            : 360,
+          data.weather?.todaySunWindow?.endHour
+            ? data.weather.todaySunWindow.endHour * 60
+            : 1140,
+          () => ({
             timeKey: liveOverlay.minuteKey,
             timeLabel: liveOverlay.timeLabel,
             actualPowerW: liveOverlay.metrics.generationPowerW,
-            predictedPowerW:
-              prev && next
-                ? Math.round((prev.predictedPowerW + next.predictedPowerW) / 2)
-                : prev?.predictedPowerW ?? next?.predictedPowerW ?? 0,
+            predictedPowerW: 0,
             gridVoltageV: liveOverlay.metrics.gridVoltageV,
-            voltageThresholdV: config.voltageThreshold,
+            voltageThresholdV: voltageLimit,
           }),
           (existing) => ({
             ...existing,
@@ -667,74 +460,73 @@ export default function OverviewClient() {
         )
       : overview.chartSeries;
 
-  const technicalDetails = liveOverlay
-    ? {
-        ...overview.technicalDetails,
-        pv1VoltageV: liveOverlay.metrics.pv1VoltageV,
-        pv1CurrentA: liveOverlay.metrics.pv1CurrentA,
-        pv2VoltageV: liveOverlay.metrics.pv2VoltageV,
-        pv2CurrentA: liveOverlay.metrics.pv2CurrentA,
-        efficiencyPct: liveOverlay.metrics.efficiencyPct,
-        inverterTempC: liveOverlay.metrics.inverterTempC,
-        gridFrequencyHz: liveOverlay.metrics.gridFrequencyHz,
-        loggerSignalPct: liveOverlay.metrics.loggerSignalPct,
-        lastReadingTime12h: liveOverlay.inverterTime12h,
-      }
-    : overview.technicalDetails;
-
-  const lastSyncedDisplay = liveOverlay
-    ? liveOverlay.lastSyncedLabel
-    : config.lastSyncedLabel;
-  const hasReadings =
-    row1.hasLiveReading !== false &&
-    (row2.gridVoltageV > 0 || row1.livePowerW > 0 || row1.dayEnergyKwh > 0);
-  const liveDcInputW =
-    row1.dcInputW !== undefined
-      ? row1.dcInputW
-      : Math.round(row2.dcVoltageV * row2.dcCurrentA);
-  const liveEffPct = row1.efficiencyPct ?? technicalDetails.efficiencyPct ?? 0;
-
-  const voltTone =
-    row2.voltageStatus.level === "overvoltage"
-      ? "red"
-      : row2.voltageStatus.level === "warning"
-      ? "amber"
-      : "emerald";
-
-  const monthProgressPct =
-    row3.thisMonthPredictedKwh > 0
-      ? Math.min(100, Math.round((row3.thisMonthProductionKwh / row3.thisMonthPredictedKwh) * 100))
-      : 0;
-
-  const dayVsPredPct =
-    row1.todayPredictedKwh > 0
-      ? Math.round(((row1.dayEnergyKwh - row1.todayPredictedKwh) / row1.todayPredictedKwh) * 100)
-      : 0;
+  const exportPowerW = liveOverlay
+    ? liveOverlay.powerFlow.exportPowerW
+    : data.powerFlow.exportPowerW;
+  const importPowerW = liveOverlay
+    ? liveOverlay.powerFlow.importPowerW
+    : data.powerFlow.importPowerW;
+  const consumptionPowerW = liveOverlay
+    ? liveOverlay.powerFlow.consumptionPowerW
+    : data.powerFlow.consumptionPowerW;
 
   return (
-    <div className="space-y-4">
-      {/* Compact Header */}
-      <div className="flex items-center justify-between gap-2 min-w-0">
+    <div className="space-y-5">
+      {/* 1. Clean Top Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-base sm:text-lg font-semibold tracking-tight text-slate-900 dark:text-zinc-50 truncate">
-            {config.plantName} · {config.capacityKw} kW
+          <h1 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-50 truncate">
+            {config.plantName}
           </h1>
-          <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 truncate tabular-nums">
-            {lastSyncedDisplay}
+          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
+            {config.capacityKw.toFixed(1)} kWp · Last synced{" "}
+            {liveOverlay ? liveOverlay.lastSyncedLabel : config.lastSyncedLabel}
+            {isStale ? " · Showing last known reading" : ""}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => fetchDashboard({ forceRefresh: true })}
-          disabled={refreshing}
-          className="liquid-press shrink-0 inline-flex items-center gap-1.5 rounded-xl liquid-subcard px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 disabled:opacity-60"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 ${refreshing ? "animate-spin" : ""}`} />
-          <span>{refreshing ? "Syncing" : "Sync"}</span>
-        </button>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="inline-flex items-center rounded-lg liquid-subcard p-0.5">
+            <button
+              type="button"
+              onClick={() => handleStepDay(-1)}
+              disabled={dateBusy}
+              aria-label="Previous day"
+              className="liquid-press rounded-md p-1.5 text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white disabled:opacity-40"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+            </button>
+            <span className="px-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 tabular-nums whitespace-nowrap">
+              {dateBusy ? "Loading..." : navigation.selectedDateLabel}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleStepDay(1)}
+              disabled={isToday || dateBusy}
+              aria-label="Next day"
+              className="liquid-press rounded-md p-1.5 text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white disabled:opacity-35"
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleManualSync()}
+            disabled={refreshing}
+            className="liquid-press inline-flex items-center gap-1.5 rounded-lg liquid-subcard px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 text-emerald-500 ${refreshing ? "animate-spin" : ""}`}
+            />
+            <span className="hidden sm:inline">
+              {refreshing ? "Syncing" : "Sync"}
+            </span>
+          </button>
+        </div>
       </div>
 
-      {/* Lightning & Surge Safety Banner + Panel Cleaning Status */}
+      {/* Transient Alert / Maintenance Banners */}
       <LightningSafetyBanner stormAlert={data.weather?.stormAlert} />
 
       {data.panelCleaning && (
@@ -745,439 +537,238 @@ export default function OverviewClient() {
         />
       )}
 
-      {/* 1. Seamless 3D Solar Energy Circulation & Sun-Path Visualizer */}
-      <PowerFlowCard
-        externalCtInstalled={Boolean(
-          effectivePowerFlow.externalCtInstalled ??
-            row1.externalCtInstalled ??
-            config.externalCtInstalled
-        )}
-        generationPowerW={effectivePowerFlow.generationPowerW}
-        dcInputW={effectivePowerFlow.dcInputW ?? liveDcInputW}
-        efficiencyPct={effectivePowerFlow.efficiencyPct ?? liveEffPct}
-        consumptionPowerW={effectivePowerFlow.consumptionPowerW}
-        exportPowerW={effectivePowerFlow.exportPowerW}
-        importPowerW={effectivePowerFlow.importPowerW}
-        deyeConnected={config.deyeConnected}
-        latitude={config.latitude ?? data.weather?.location?.latitude}
-        longitude={config.longitude ?? data.weather?.location?.longitude}
-        capacityKw={config.capacityKw}
-        dayEnergyKwh={row1.dayEnergyKwh}
-        gridVoltageV={row2.gridVoltageV}
-        voltageWarningV={config.voltageWarning}
-        voltageThresholdV={config.voltageThreshold}
-        inverterTempC={technicalDetails.inverterTempC}
-        cloudCoverPct={
-          data.weather?.todayAvgCloudCoverPct ?? row1.todayAvgCloudCoverPct
-        }
-        sunriseIso={data.weather?.todaySunWindow?.sunriseIso}
-        sunsetIso={data.weather?.todaySunWindow?.sunsetIso}
-        hourlyWeather={data.weather?.todayHourly}
-        plantTimezone={activePlantTz}
-        liveIst={liveIst}
-        simMode={simMode}
-        simMinute={simMinute}
-        simDoy={simDoy}
-        panelPrefs={panelPrefs}
-        shadowProfile={data.shadowProfile}
-        showShadowProfile={showShadowProfile}
-      />
-
-      {/* Previous / Next Day Switcher */}
-      <div className="rounded-2xl liquid-card px-2.5 sm:px-3 py-2 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => handleStepDay(-1)}
-          disabled={dateBusy}
-          className="liquid-press shrink-0 inline-flex items-center gap-1 rounded-xl liquid-subcard px-2.5 py-1.5 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-zinc-200 disabled:opacity-50"
-        >
-          <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
-          <span>Previous</span>
-        </button>
-
-        <div className="text-center min-w-0 px-1 text-[11px] min-[375px]:text-xs sm:text-sm font-semibold text-slate-900 dark:text-zinc-50 tabular-nums truncate">
-          {dateBusy ? "Loading..." : navigation.selectedDateLabel}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => handleStepDay(1)}
-          disabled={isToday || dateBusy}
-          className="liquid-press shrink-0 inline-flex items-center gap-1 rounded-xl liquid-subcard px-2.5 py-1.5 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-zinc-200 disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          <span>Next</span>
-          <ArrowRight className="h-3.5 w-3.5 shrink-0" />
-        </button>
-      </div>
-
-      {/* Responsive 2-Column Mobile & 3-Column Desktop Grid */}
-      <section aria-label="Solar Overview Metrics and Chart">
-        <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4 items-stretch">
-          {/* 1: Inverter AC Output */}
+      {/* 2. Primary KPI Overview (6 concise cards, zero duplicates) */}
+      <section aria-label="Primary Solar Metrics">
+        <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 items-stretch">
+          {/* KPI 1: Live Solar Power */}
           <MetricCard
-            label="Inverter AC"
-            value={hasReadings ? formatLivePower(row1.livePowerW) : "--"}
-            badgeText={row1.isGenerating ? "LIVE" : row1.liveStatus}
-            badgeTone={row1.isGenerating ? "emerald" : "neutral"}
+            label="Live Solar Power"
+            mobileLabel="Solar Power"
+            value={`${solarKw.toFixed(2)} kW`}
+            badgeText={displayStatus}
+            badgeTone={
+              isVoltageAlert
+                ? "red"
+                : isStale
+                ? "amber"
+                : isGenerating
+                ? "emerald"
+                : "neutral"
+            }
             valueToneClass={
-              row1.isGenerating
-                ? "text-emerald-600 dark:text-emerald-400"
-                : "text-slate-900 dark:text-zinc-50"
+              isGenerating
+                ? "text-amber-600 dark:text-amber-400"
+                : "text-slate-900 dark:text-slate-50"
             }
             statusLine={
-              liveEffPct > 0
-                ? `${liveEffPct.toFixed(1)}% Eff · Peak ${row1.todayPeakPowerW.toLocaleString("en-IN")}W`
-                : `Peak ${row1.todayPeakPowerW.toLocaleString("en-IN")}W`
-            }
-            icon={<Zap className="h-3.5 w-3.5 text-emerald-600" />}
-            className="lg:order-1"
-          />
-
-          {/* 2: Total Day Output */}
-          <MetricCard
-            label={isToday ? "Today Output" : "Day Output"}
-            value={`${row1.dayEnergyKwh.toFixed(2)} kWh`}
-            statusLine={
-              row1.todayPredictedKwh > 0
-                ? `${dayVsPredPct >= 0 ? "+" : ""}${dayVsPredPct}% vs target`
-                : navigation.selectedDate
-            }
-            statusToneClass={
-              dayVsPredPct >= -5
-                ? "text-emerald-600 dark:text-emerald-400"
-                : "text-slate-500 dark:text-zinc-400"
+              effPct > 0
+                ? `${effPct.toFixed(1)}% eff · Peak ${(row1.todayPeakPowerW / 1000).toFixed(2)} kW`
+                : `Peak ${(row1.todayPeakPowerW / 1000).toFixed(2)} kW`
             }
             icon={<Sun className="h-3.5 w-3.5 text-amber-500" />}
-            className="lg:order-2"
           />
 
-          {/* 3: AI Predicted */}
+          {/* KPI 2: Today's Yield vs Target */}
           <MetricCard
-            label="AI Predicted"
-            value={`${row1.todayPredictedKwh.toFixed(2)} kWh`}
-            statusLine={row1.todayPeakWindow12h}
-            icon={<CloudSun className="h-3.5 w-3.5 text-emerald-600" />}
-            className="lg:order-3"
-          />
-
-          {/* 4: L1 Grid V & A */}
-          <MetricCard
-            label="L1 Grid V & A"
-            value={
-              row2.gridVoltageV > 0
-                ? `${row2.gridVoltageV.toFixed(1)}V · ${row2.gridCurrentA.toFixed(1)}A`
-                : "--"
-            }
-            badgeText={
-              row2.voltageStatus.level === "overvoltage"
-                ? "264V!"
-                : row2.voltageStatus.level === "warning"
-                ? "WARN"
-                : "LIVE"
-            }
-            badgeTone={voltTone}
-            valueToneClass={row2.voltageStatus.textColorClass}
-            statusToneClass={row2.voltageStatus.textColorClass}
-            statusLine={`Peak ${row2.todayPeakVoltageV.toFixed(1)}V`}
-            icon={<Activity className="h-3.5 w-3.5 text-emerald-600" />}
-            className="lg:order-4"
-          />
-
-          {/* 5: Solar DC Input (PV1 + PV2) */}
-          <MetricCard
-            label="Solar DC Input"
-            value={hasReadings ? formatLivePower(liveDcInputW) : "--"}
-            badgeText="LIVE"
-            badgeTone={liveDcInputW > 20 || row2.dcVoltageV > 10 ? "emerald" : "neutral"}
+            label={isToday ? "Today's Yield" : "Day Yield"}
+            value={`${todayKwh.toFixed(2)} kWh`}
+            badgeText={targetKwh > 0 ? `${yieldPct}%` : undefined}
+            badgeTone={yieldPct >= 80 ? "emerald" : "amber"}
+            progressPct={targetKwh > 0 ? yieldPct : null}
+            progressTone="amber"
             statusLine={
-              hasReadings
-                ? `${row2.dcVoltageV.toFixed(1)}V · ${row2.dcCurrentA.toFixed(1)}A`
-                : `Peak ${row2.todayPeakDcV.toFixed(0)}V`
+              targetKwh > 0
+                ? `Target ${targetKwh.toFixed(2)} kWh`
+                : navigation.selectedDate
             }
             icon={<Zap className="h-3.5 w-3.5 text-amber-500" />}
-            className="lg:order-5"
           />
 
-          {/* 6: Solar AC Output V, A & Efficiency */}
-          <MetricCard
-            label="Solar AC"
-            value={
-              row2.acVoltageV > 0
-                ? `${row2.acVoltageV.toFixed(1)}V · ${row2.acCurrentA.toFixed(1)}A`
-                : "--"
-            }
-            badgeText={liveEffPct > 0 ? `${liveEffPct.toFixed(1)}% Eff` : "LIVE"}
-            badgeTone={row2.acCurrentA > 0.1 ? "emerald" : "neutral"}
-            statusLine={`Peak ${row2.todayPeakAcA.toFixed(1)}A`}
-            icon={<Activity className="h-3.5 w-3.5 text-slate-500" />}
-            className="lg:order-6"
-          />
-
-          {/* 7: Month Output */}
-          <MetricCard
-            label="Month Output"
-            value={`${row3.thisMonthProductionKwh.toLocaleString("en-IN")} kWh`}
-            statusLine={row3.selectedMonthLabel}
-            icon={<Calendar className="h-3.5 w-3.5 text-emerald-600" />}
-            className="lg:order-7"
-          />
-
-          {/* 8: Month Predicted */}
-          <MetricCard
-            label="Month Target"
-            value={`${row3.thisMonthPredictedKwh.toLocaleString("en-IN")} kWh`}
-            statusLine={`${monthProgressPct}% achieved`}
-            statusToneClass="text-emerald-600 dark:text-emerald-400"
-            icon={<TrendingUp className="h-3.5 w-3.5 text-emerald-600" />}
-            className="lg:order-8"
-          />
-
-          {/* 9: Year Output */}
-          <MetricCard
-            label="Year Output"
-            value={`${row3.thisYearProductionKwh.toLocaleString("en-IN")} kWh`}
-            statusLine={row3.selectedYearLabel}
-            icon={<Sun className="h-3.5 w-3.5 text-emerald-600" />}
-            className="lg:order-9"
-          />
-
-          {/* 10: Today / Day Saved */}
-          <MetricCard
-            label={isToday ? "Today Saved" : "Day Saved"}
-            value={formatInr(row5.todaySavedInr)}
-            statusLine={`${row5.dayEnergyKwh.toFixed(2)} kWh`}
-            valueToneClass="text-emerald-600 dark:text-emerald-400"
-            icon={<IndianRupee className="h-3.5 w-3.5 text-emerald-600" />}
-            className="lg:order-11"
-          />
-
-          {/* 11: Combined Solar + Forecast + Grid Chart */}
-          <div className="col-span-2 lg:col-span-3 lg:order-10 min-w-0">
-            <CombinedSolarChart
-              data={chartSeries}
-              voltageThresholdV={config.voltageThreshold}
-            />
-          </div>
-
-          {/* 12: Month Saved */}
-          <MetricCard
-            label="Month Saved"
-            value={formatInr(row5.thisMonthSavedInr)}
-            statusLine={row3.selectedMonthLabel}
-            icon={<IndianRupee className="h-3.5 w-3.5 text-emerald-600" />}
-            className="lg:order-12"
-          />
-
-          {/* 13: Year Saved */}
-          <MetricCard
-            label="Year Saved"
-            value={formatInr(row5.thisYearSavedInr)}
-            statusLine={row3.selectedYearLabel}
-            icon={<IndianRupee className="h-3.5 w-3.5 text-emerald-600" />}
-            className="lg:order-13"
-          />
-
-          {/* 14: Lifetime Saved Highlight */}
-          <div className="col-span-2 lg:col-span-3 lg:order-14 min-w-0">
+          {/* KPI 3: Grid Voltage & Current (links to detailed Grid Health page) */}
+          <Link href="/over-voltage" className="block h-full min-w-0">
             <MetricCard
-              label="Total Lifetime Saved"
-              value={formatInr(row5.totalSavedInr)}
-              badgeText="All-Time"
-              badgeTone="emerald"
-              highlight
-              valueToneClass="text-emerald-600 dark:text-emerald-400"
-              statusLine={`${Math.round(row5.lifetimeAnchorKwh).toLocaleString("en-IN")} kWh lifetime`}
-              icon={<IndianRupee className="h-3.5 w-3.5 text-emerald-600" />}
+              label="Grid Voltage & Current"
+              mobileLabel="Grid V & A"
+              value={
+                acVoltage > 0
+                  ? `${acVoltage.toFixed(1)} V · ${acCurrent.toFixed(2)} A`
+                  : "--"
+              }
+              badgeText={isVoltageAlert ? "ALERT" : "NORMAL"}
+              badgeTone={isVoltageAlert ? "red" : "emerald"}
+              valueToneClass={
+                isVoltageAlert
+                  ? "text-red-600 dark:text-red-400"
+                  : "text-emerald-600 dark:text-emerald-400"
+              }
+              statusLine={`Limit ${voltageLimit.toFixed(1)} V · Peak ${row2.todayPeakVoltageV.toFixed(1)} V`}
+              icon={
+                <Activity
+                  className={`h-3.5 w-3.5 ${
+                    isVoltageAlert ? "text-red-500" : "text-emerald-500"
+                  }`}
+                />
+              }
+              className="hover:border-slate-400/40 dark:hover:border-slate-600/60 transition-colors"
             />
-          </div>
+          </Link>
+
+          {/* KPI 4: PV DC Input */}
+          <MetricCard
+            label="PV DC Input"
+            value={
+              pvVoltage > 0 || pvCurrent > 0
+                ? `${pvVoltage.toFixed(1)} V · ${pvCurrent.toFixed(2)} A`
+                : "0.0 V · 0.00 A"
+            }
+            badgeText={dcInputW > 20 ? "ACTIVE" : "STANDBY"}
+            badgeTone={dcInputW > 20 ? "amber" : "neutral"}
+            valueToneClass={
+              dcInputW > 20
+                ? "text-amber-600 dark:text-amber-400"
+                : "text-slate-700 dark:text-slate-300"
+            }
+            statusLine={`DC Input ${wattsToKw(dcInputW).toFixed(2)} kW`}
+            icon={<Zap className="h-3.5 w-3.5 text-amber-500" />}
+          />
+
+          {/* KPI 5: Monthly Generation */}
+          <MetricCard
+            label="Monthly Yield"
+            value={`${row3.thisMonthProductionKwh.toFixed(1)} kWh`}
+            badgeText={row3.thisMonthPredictedKwh > 0 ? `${monthProgressPct}%` : undefined}
+            badgeTone="emerald"
+            progressPct={row3.thisMonthPredictedKwh > 0 ? monthProgressPct : null}
+            progressTone="emerald"
+            statusLine={
+              row3.thisMonthPredictedKwh > 0
+                ? `${row3.selectedMonthLabel} · Target ${row3.thisMonthPredictedKwh.toFixed(0)} kWh`
+                : row3.selectedMonthLabel
+            }
+            icon={<Calendar className="h-3.5 w-3.5 text-emerald-500" />}
+          />
+
+          {/* KPI 6: Peak Sun Window */}
+          <MetricCard
+            label="Peak Sun Window"
+            mobileLabel="Peak Window"
+            value={row1.todayPeakWindow12h || "--"}
+            statusLine={
+              data.weather?.todaySunWindow?.sunrise12h &&
+              data.weather?.todaySunWindow?.sunset12h
+                ? `Sun ${data.weather.todaySunWindow.sunrise12h} – ${data.weather.todaySunWindow.sunset12h}`
+                : `${plantParts.timezone}`
+            }
+            icon={<Sun className="h-3.5 w-3.5 text-amber-500" />}
+          />
         </div>
       </section>
 
-      {/* Standalone Smart Appliance Window Advisor */}
-      <SmartApplianceAdvisorCard
-        userId={userId}
-        todayHourly={data.weather?.todayHourly ?? []}
-        sunWindow={data.weather?.todaySunWindow}
-        livePowerW={row1.livePowerW}
-        plantTimezone={activePlantTz}
+      {/* 3. Live Energy Flow & Sunrise-to-Sunset Progress */}
+      <PowerFlowCard
+        externalCtInstalled={Boolean(
+          config.externalCtInstalled ?? row1.externalCtInstalled
+        )}
+        generationPowerW={powerW}
+        dcInputW={dcInputW}
+        efficiencyPct={effPct}
+        consumptionPowerW={consumptionPowerW}
+        exportPowerW={exportPowerW}
+        importPowerW={importPowerW}
+        sunrise12h={data.weather?.todaySunWindow?.sunrise12h ?? "06:00 AM"}
+        sunset12h={data.weather?.todaySunWindow?.sunset12h ?? "06:30 PM"}
+        solarProgress={solarProgress}
+        localTimeLabel={plantParts.time12h}
+        timezoneLabel={navigation.tzAbbr ?? plantParts.tzAbbr}
+        capacityKw={config.capacityKw}
+        isVoltageAlert={isVoltageAlert}
+        acVoltage={acVoltage}
+        voltageLimit={voltageLimit}
       />
 
-      {/* 3. Multi-Period Analysis Section */}
-      <AnalysisSection />
-
-      {/* 4. Environmental Benefits Section */}
-      <EnvironmentalBenefitsSection
-        lifetimeTotalKwh={data.environmental.lifetimeTotalKwh}
+      {/* 4. Solar Generation & Grid Voltage Chart */}
+      <CombinedSolarChart
+        data={chartSeries}
+        voltageThresholdV={voltageLimit}
+        capacityKw={config.capacityKw}
       />
 
-      {/* 5. Collapsed Technical View Accordion */}
-      <section
-        aria-label="Technical View"
-        className="rounded-2xl liquid-card overflow-hidden"
-      >
+      {/* 5. Autonomous Hourly Report */}
+      <AutonomousHourlyReportSection />
+
+      {/* 6. Secondary Inverter Details (clean, no raw JSON dumps) */}
+      <section className="rounded-xl liquid-card overflow-hidden">
         <button
           type="button"
-          onClick={() => setTechOpen((v) => !v)}
+          onClick={() => setDetailsOpen((v) => !v)}
           className="liquid-press w-full px-4 sm:px-5 py-3.5 flex items-center justify-between text-left"
         >
-          <div className="flex items-center gap-2">
-            <Cpu className="h-4 w-4 text-slate-500 dark:text-zinc-400" />
-            <span className="text-sm font-semibold text-slate-900 dark:text-zinc-50">
-              Technical View
-            </span>
-          </div>
-          {techOpen ? (
-            <ChevronUp className="h-4 w-4 text-slate-500" />
+          <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+            <Cpu className="h-4 w-4 text-slate-400" />
+            Inverter Details
+          </span>
+          {detailsOpen ? (
+            <ChevronUp className="h-4 w-4 text-slate-400" />
           ) : (
-            <ChevronDown className="h-4 w-4 text-slate-500" />
+            <ChevronDown className="h-4 w-4 text-slate-400" />
           )}
         </button>
 
-        {techOpen && (
-          <div className="border-t border-white/40 dark:border-white/[0.08] p-4 sm:p-5 space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3">
-              <div className="rounded-xl liquid-subcard p-3">
-                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-                  PV1 String
-                </div>
-                <div className="mt-1 text-sm font-semibold tabular-nums">
-                  {technicalDetails.pv1VoltageV.toFixed(1)}V · {technicalDetails.pv1CurrentA.toFixed(2)}A
-                </div>
+        {detailsOpen && (
+          <div className="border-t border-[var(--suniq-border)] p-4 sm:p-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <div className="rounded-lg liquid-subcard p-3">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                PV String 1
               </div>
-
-              <div className="rounded-xl liquid-subcard p-3">
-                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-                  PV2 String
-                </div>
-                <div className="mt-1 text-sm font-semibold tabular-nums">
-                  {technicalDetails.pv2VoltageV.toFixed(1)}V · {technicalDetails.pv2CurrentA.toFixed(2)}A
-                </div>
-              </div>
-
-              <div className="rounded-xl liquid-subcard p-3">
-                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-                  Efficiency
-                </div>
-                <div className="mt-1 text-sm font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-                  {technicalDetails.efficiencyPct > 0
-                    ? `${technicalDetails.efficiencyPct.toFixed(1)}%`
-                    : "--"}
-                </div>
-              </div>
-
-              <div className="rounded-xl liquid-subcard p-3">
-                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-                  Temp
-                </div>
-                <div className="mt-1 text-sm font-semibold tabular-nums">
-                  {technicalDetails.inverterTempC.toFixed(1)} °C
-                </div>
-              </div>
-
-              <div className="rounded-xl liquid-subcard p-3">
-                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-                  Frequency
-                </div>
-                <div className="mt-1 text-sm font-semibold tabular-nums">
-                  {technicalDetails.gridFrequencyHz.toFixed(2)} Hz
-                </div>
-              </div>
-
-              <div className="rounded-xl liquid-subcard p-3">
-                <div className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 flex items-center gap-1">
-                  <Wifi className="h-3 w-3" /> Signal
-                </div>
-                <div className="mt-1 text-sm font-semibold tabular-nums">
-                  {technicalDetails.loggerSignalPct}%
-                </div>
+              <div className="mt-1 text-sm font-semibold tabular-nums">
+                {technicalDetails.pv1VoltageV.toFixed(1)} V ·{" "}
+                {technicalDetails.pv1CurrentA.toFixed(2)} A
               </div>
             </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-zinc-400">
-              <div className="flex flex-wrap gap-3 tabular-nums">
-                <span>Station: {config.stationId || "--"}</span>
-                <span>SN: {config.inverterSn || "--"}</span>
-                <span>Cal: {config.efficiencyCalFactor.toFixed(2)}</span>
+            <div className="rounded-lg liquid-subcard p-3">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                PV String 2
               </div>
-              <button
-                type="button"
-                onClick={() => setRawOpen((v) => !v)}
-                className="liquid-press font-medium text-emerald-600 hover:underline dark:text-emerald-400"
-              >
-                {rawOpen ? "Hide Raw JSON" : "Raw JSON"}
-              </button>
+              <div className="mt-1 text-sm font-semibold tabular-nums">
+                {technicalDetails.pv2VoltageV.toFixed(1)} V ·{" "}
+                {technicalDetails.pv2CurrentA.toFixed(2)} A
+              </div>
             </div>
-
-            {rawOpen && (
-              <pre className="rounded-xl liquid-subcard p-3 text-[11px] font-mono overflow-x-auto text-slate-700 dark:text-zinc-300">
-                {technicalDetails.rawJson
-                  ? JSON.stringify(JSON.parse(technicalDetails.rawJson), null, 2)
-                  : JSON.stringify(technicalDetails, null, 2)}
-              </pre>
-            )}
+            <div className="rounded-lg liquid-subcard p-3">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Efficiency
+              </div>
+              <div className="mt-1 text-sm font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                {effPct > 0 ? `${effPct.toFixed(1)}%` : "--"}
+              </div>
+            </div>
+            <div className="rounded-lg liquid-subcard p-3">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Temperature
+              </div>
+              <div className="mt-1 text-sm font-semibold tabular-nums">
+                {technicalDetails.inverterTempC.toFixed(1)} °C
+              </div>
+            </div>
+            <div className="rounded-lg liquid-subcard p-3">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Grid Frequency
+              </div>
+              <div className="mt-1 text-sm font-semibold tabular-nums">
+                {technicalDetails.gridFrequencyHz.toFixed(2)} Hz
+              </div>
+            </div>
+            <div className="rounded-lg liquid-subcard p-3">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                <Wifi className="h-3 w-3" /> Signal
+              </div>
+              <div className="mt-1 text-sm font-semibold tabular-nums">
+                {technicalDetails.loggerSignalPct}%
+              </div>
+            </div>
           </div>
         )}
       </section>
-
-      {/* 6. Collapsible 3D Simulation & Panel Layout Settings */}
-      {(() => {
-        const coords = resolvePlantCoordinates(
-          config.latitude ?? data.weather?.location?.latitude,
-          config.longitude ?? data.weather?.location?.longitude
-        );
-        const activeDateStr = simMode
-          ? dayOfYearToDateStr(liveIst.year, simDoy)
-          : liveIst.dateStr;
-        const sunWin = resolveSunWindow({
-          sunriseIso: simMode ? null : data.weather?.todaySunWindow?.sunriseIso,
-          sunsetIso: simMode ? null : data.weather?.todaySunWindow?.sunsetIso,
-          latitude: coords.latitude,
-          longitude: coords.longitude,
-          dateStr: activeDateStr,
-          plantTimezone: activePlantTz,
-        });
-        const minScrubMin = sunWin.startHour * 60;
-        const maxScrubMin = Math.min(1435, sunWin.endHour * 60);
-        const activeMinute = simMode
-          ? Math.min(maxScrubMin, Math.max(minScrubMin, simMinute))
-          : liveIst.hour * 60 + liveIst.minute;
-        const solarPos = calculateSolarPosition({
-          latitude: coords.latitude,
-          longitude: coords.longitude,
-          dateStr: activeDateStr,
-          minuteOfDay: activeMinute,
-          plantTimezone: activePlantTz,
-        });
-
-        return (
-          <Solar3DSettingsSection
-            simMode={simMode}
-            onSimModeChange={setSimMode}
-            activeMinute={activeMinute}
-            minScrubMin={minScrubMin}
-            maxScrubMin={maxScrubMin}
-            onSimMinuteChange={setSimMinute}
-            activeDoy={simMode ? simDoy : dateStrToDayOfYear(liveIst.dateStr)}
-            onSimDoyChange={setSimDoy}
-            onResetLive={handleReset3DLive}
-            time12h={solarPos.time12h}
-            shortDateLabel={solarPos.shortDateLabel}
-            seasonLabel={solarPos.season}
-            sunrise12h={sunWin.sunrise12h}
-            sunset12h={sunWin.sunset12h}
-            gridVoltageV={row2.gridVoltageV}
-            voltageWarningV={config.voltageWarning}
-            voltageThresholdV={config.voltageThreshold}
-            prefs={panelPrefs}
-            syncStatus={layoutSyncStatus}
-            showShadowProfile={showShadowProfile}
-            shadowStatusBadge={data.shadowProfile?.statusBadge}
-            onToggleShadowProfile={setShowShadowProfile}
-            onUpdatePanelLayout={handleUpdatePanelLayout}
-            onSavePanelLayoutNow={handleSavePanelLayoutNow}
-          />
-        );
-      })()}
     </div>
   );
 }

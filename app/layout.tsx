@@ -6,9 +6,9 @@ import { PwaProvider } from "@/components/PwaManager";
 import { AuthProvider } from "@/components/AuthProvider";
 
 export const metadata: Metadata = {
-  title: "SunIQ — Smart Solar Monitor",
+  title: "SunIQ — Solar Monitor",
   description:
-    "Mobile-first solar PV monitoring, Open-Meteo Kerala weather prediction, 264V grid diagnostics, KSEB net-metering, and Gemini AI assistant.",
+    "Smart solar PV monitoring, location-aware weather forecasts, grid voltage protection, net-metering billing, and automated hourly reports.",
   manifest: "/manifest.json",
   applicationName: "SunIQ",
   appleWebApp: {
@@ -31,7 +31,7 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: "#060A12",
+  themeColor: "#090d16",
 };
 
 const themeScript = `(function(){try{var t=localStorage.getItem('solar-theme');var d=t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches);if(d){document.documentElement.classList.add('dark');}}catch(e){}})();`;
@@ -42,11 +42,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html
-      lang="en"
-      suppressHydrationWarning
-      className="h-full antialiased"
-    >
+    <html lang="en" suppressHydrationWarning className="h-full antialiased">
       <head>
         <meta name="mobile-web-app-capable" content="yes" />
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
