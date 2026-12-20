@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import {
   Activity,
   AlertCircle,
@@ -14,7 +15,9 @@ import {
   Loader2,
   RotateCcw,
   Save,
+  Settings,
   SlidersHorizontal,
+  Zap,
 } from "lucide-react";
 import {
   FACING_OPTIONS,
@@ -43,7 +46,18 @@ interface Solar3DSettingsSectionProps {
   seasonLabel: string;
   sunrise12h: string;
   sunset12h: string;
+  capacityKw: number;
+  pvVoltageV: number;
+  pvCurrentA: number;
+  solarKw: number;
+  simPvKw: number | null;
+  onSimPvKwChange: (kw: number) => void;
+  simPvVoltageV: number | null;
+  onSimPvVoltageChange: (v: number) => void;
+  simGridVoltageV: number | null;
+  onSimGridVoltageChange: (v: number) => void;
   gridVoltageV: number;
+  voltageNominalV: number;
   voltageWarningV: number;
   voltageThresholdV: number;
   prefs: PanelLayoutPreferences;
@@ -73,7 +87,18 @@ export function Solar3DSettingsSection({
   seasonLabel,
   sunrise12h,
   sunset12h,
+  capacityKw,
+  pvVoltageV,
+  pvCurrentA,
+  solarKw,
+  simPvKw,
+  onSimPvKwChange,
+  simPvVoltageV,
+  onSimPvVoltageChange,
+  simGridVoltageV,
+  onSimGridVoltageChange,
   gridVoltageV,
+  voltageNominalV,
   voltageWarningV,
   voltageThresholdV,
   prefs,
@@ -126,50 +151,94 @@ export function Solar3DSettingsSection({
 
       {open && (
         <div className="border-t border-white/40 dark:border-white/[0.08] p-4 sm:p-5 space-y-4">
-          {/* Sun-Path Simulation Scrubbers */}
-          <div className="rounded-xl liquid-subcard p-3 sm:p-4 space-y-3">
+          {/* Live vs. Interactive Simulation Mode & Voltage Controls */}
+          <div className="rounded-xl liquid-subcard p-3 sm:p-4 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="space-y-0.5">
-                <div className="text-xs font-semibold text-slate-900 dark:text-zinc-50">
-                  Sun-Path Time &amp; Season Simulation
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-50">
+                    Live Telemetry &amp; Voltage Simulation
+                  </span>
+                  {simMode && (
+                    <span className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                      Simulation Preview
+                    </span>
+                  )}
                 </div>
-                <div className="text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                   {seasonLabel} · Sunrise {sunrise12h} – Sunset {sunset12h}
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold tabular-nums ${
-                    voltLevel === "overvoltage"
-                      ? "border-red-500/40 bg-red-500/15 text-red-700 dark:text-red-300"
-                      : voltLevel === "warning"
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                      : "border-slate-300/60 dark:border-white/15 bg-white/40 dark:bg-white/[0.06] text-slate-700 dark:text-zinc-200"
-                  }`}
-                >
-                  <Activity className="h-3 w-3" />
-                  <span>{gridVoltageV > 0 ? `${gridVoltageV.toFixed(1)} V` : "-- V"}</span>
-                </span>
-
+              {/* Explicit Mode Toggle */}
+              <div className="inline-flex items-center rounded-lg border border-[var(--suniq-border)] p-0.5 bg-[var(--suniq-surface)]">
                 <button
                   type="button"
                   onClick={onResetLive}
-                  className="liquid-press inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
+                  className={`liquid-press rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                    !simMode
+                      ? "bg-emerald-600 text-white"
+                      : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+                  }`}
                 >
-                  {simMode ? (
-                    <>
-                      <RotateCcw className="h-3 w-3" />
-                      <span>Return to Live</span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                      <span>Live Active</span>
-                    </>
-                  )}
+                  Live Telemetry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSimModeChange(true)}
+                  className={`liquid-press rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                    simMode
+                      ? "bg-amber-500 text-slate-950"
+                      : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+                  }`}
+                >
+                  Interactive Simulation
                 </button>
               </div>
+            </div>
+
+            {/* Configured Grid Voltage Limit Readout */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--suniq-border)] bg-[var(--suniq-surface)] px-3 py-2 text-[11px] tabular-nums">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
+                  <Activity
+                    className={`h-3.5 w-3.5 ${
+                      voltLevel === "overvoltage"
+                        ? "text-red-500"
+                        : voltLevel === "warning"
+                        ? "text-amber-500"
+                        : "text-emerald-500"
+                    }`}
+                  />
+                  Grid:{" "}
+                  <strong
+                    className={
+                      voltLevel === "overvoltage"
+                        ? "text-red-600 dark:text-red-400"
+                        : voltLevel === "warning"
+                        ? "text-amber-600 dark:text-amber-400"
+                        : "text-emerald-600 dark:text-emerald-400"
+                    }
+                  >
+                    {gridVoltageV > 0 ? `${gridVoltageV.toFixed(1)} V` : "--"}
+                  </strong>
+                </span>
+                <span className="text-slate-500 dark:text-slate-400">
+                  Nominal {voltageNominalV.toFixed(0)} V · Warn{" "}
+                  {voltageWarningV.toFixed(0)} V · Limit{" "}
+                  <strong className="text-red-600 dark:text-red-400">
+                    {voltageThresholdV.toFixed(1)} V
+                  </strong>
+                </span>
+              </div>
+
+              <Link
+                href="/settings"
+                className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+              >
+                <Settings className="h-3 w-3" />
+                Edit limit
+              </Link>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -218,6 +287,115 @@ export function Solar3DSettingsSection({
                 />
               </label>
             </div>
+
+            {/* Simulated Solar PV Power, PV Voltage & Grid Voltage Sliders */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[var(--suniq-border)]">
+              <label className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                  <span className="inline-flex items-center gap-1">
+                    <Zap className="h-3 w-3 text-amber-500" /> Solar PV Power
+                  </span>
+                  <span>{(simMode && simPvKw !== null ? simPvKw : solarKw).toFixed(2)} kW</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(1, Number(capacityKw.toFixed(1)))}
+                  step={0.1}
+                  value={simMode && simPvKw !== null ? simPvKw : solarKw}
+                  onChange={(e) => {
+                    onSimModeChange(true);
+                    onSimPvKwChange(Number(e.target.value));
+                  }}
+                  aria-label="Simulate solar PV power"
+                  className="w-full h-1.5 accent-amber-500 cursor-pointer"
+                />
+              </label>
+
+              <label className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                  <span>PV String Voltage</span>
+                  <span>
+                    {(simMode && simPvVoltageV !== null ? simPvVoltageV : pvVoltageV).toFixed(0)} V ·{" "}
+                    {pvCurrentA.toFixed(2)} A
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={550}
+                  step={5}
+                  value={Math.min(
+                    550,
+                    Math.max(0, simMode && simPvVoltageV !== null ? simPvVoltageV : pvVoltageV)
+                  )}
+                  onChange={(e) => {
+                    onSimModeChange(true);
+                    onSimPvVoltageChange(Number(e.target.value));
+                  }}
+                  aria-label="Simulate PV DC voltage"
+                  className="w-full h-1.5 accent-amber-500 cursor-pointer"
+                />
+              </label>
+
+              <label className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                  <span>Grid AC Voltage</span>
+                  <span
+                    className={
+                      voltLevel === "overvoltage"
+                        ? "text-red-600 dark:text-red-400 font-semibold"
+                        : voltLevel === "warning"
+                        ? "text-amber-600 dark:text-amber-400 font-semibold"
+                        : "text-emerald-600 dark:text-emerald-400"
+                    }
+                  >
+                    {(simMode && simGridVoltageV !== null ? simGridVoltageV : gridVoltageV).toFixed(1)} V
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={190}
+                  max={280}
+                  step={0.5}
+                  value={Math.min(
+                    280,
+                    Math.max(
+                      190,
+                      simMode && simGridVoltageV !== null
+                        ? simGridVoltageV
+                        : gridVoltageV > 0
+                        ? gridVoltageV
+                        : voltageNominalV
+                    )
+                  )}
+                  onChange={(e) => {
+                    onSimModeChange(true);
+                    onSimGridVoltageChange(Number(e.target.value));
+                  }}
+                  aria-label="Simulate grid AC voltage"
+                  className={`w-full h-1.5 cursor-pointer ${
+                    voltLevel === "overvoltage" ? "accent-red-500" : "accent-emerald-500"
+                  }`}
+                />
+              </label>
+            </div>
+
+            {simMode && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-amber-600 dark:text-amber-400">
+                <span>
+                  Preview only — live saved Deye telemetry and daily totals are untouched.
+                </span>
+                <button
+                  type="button"
+                  onClick={onResetLive}
+                  className="liquid-press inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Return to Live
+                </button>
+              </div>
+            )}
 
             {onToggleShadowProfile && (
               <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-white/30 dark:border-white/[0.06]">

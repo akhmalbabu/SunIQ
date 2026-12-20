@@ -790,7 +790,7 @@ export default function OverviewClient() {
         </div>
       </section>
 
-      {/* 3. Interactive 3D Home Solar Simulation & Sun-Path Progress */}
+      {/* 3. Box-Free Interactive 3D Home Solar Simulation & Live Voltage Paths */}
       <SolarHome3DCard
         externalCtInstalled={Boolean(
           config.externalCtInstalled ?? row1.externalCtInstalled
@@ -801,6 +801,10 @@ export default function OverviewClient() {
         consumptionPowerW={consumptionPowerW}
         exportPowerW={exportPowerW}
         importPowerW={importPowerW}
+        pvVoltageV={pvVoltage}
+        pvCurrentA={pvCurrent}
+        acCurrentA={acCurrent}
+        gridStatusLabel={displayStatus}
         latitude={config.latitude ?? data.weather?.location?.latitude}
         longitude={config.longitude ?? data.weather?.location?.longitude}
         plantTimezone={activePlantTz}
@@ -808,6 +812,7 @@ export default function OverviewClient() {
         capacityKw={config.capacityKw}
         dayEnergyKwh={todayKwh}
         gridVoltageV={acVoltage}
+        voltageNominalV={config.voltageNominal}
         voltageWarningV={config.voltageWarning}
         voltageThresholdV={voltageLimit}
         isVoltageAlert={isVoltageAlert}

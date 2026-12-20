@@ -2,7 +2,7 @@
 
 import dynamic from "next/dynamic";
 import { useMemo, useState } from "react";
-import { Compass, Sun, Sunrise, Sunset } from "lucide-react";
+import { Compass, Sunrise, Sunset } from "lucide-react";
 import {
   PowerFlow2DFallback,
   PowerFlowFallbackData,
@@ -25,7 +25,11 @@ import {
   resolveSunWindow,
   simulateSolarPowerAtTime,
 } from "@/lib/sun-astronomy";
-import { computeSolarDayProgress } from "@/lib/solarCalculations";
+import {
+  computeSolarDayProgress,
+  roundTo,
+  wattsToKw,
+} from "@/lib/solarCalculations";
 import type { IstParts } from "@/lib/time";
 import type { ShadowProfilerResult } from "@/lib/shadow-profiler";
 
@@ -34,7 +38,7 @@ const Solar3DScene = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="w-full h-full flex items-center justify-center rounded-lg liquid-subcard text-xs text-slate-500 dark:text-slate-400">
+      <div className="w-full h-full flex items-center justify-center text-xs text-slate-500 dark:text-slate-400">
         Loading 3D solar model...
       </div>
     ),
@@ -49,6 +53,10 @@ export interface SolarHome3DCardProps {
   consumptionPowerW: number | null;
   exportPowerW: number;
   importPowerW: number;
+  pvVoltageV: number;
+  pvCurrentA: number;
+  acCurrentA: number;
+  gridStatusLabel: string;
   latitude?: number | null;
   longitude?: number | null;
   plantTimezone?: string | null;
@@ -56,6 +64,7 @@ export interface SolarHome3DCardProps {
   capacityKw: number;
   dayEnergyKwh: number;
   gridVoltageV: number;
+  voltageNominalV: number;
   voltageWarningV: number;
   voltageThresholdV: number;
   isVoltageAlert: boolean;
@@ -85,6 +94,10 @@ export function SolarHome3DCard({
   consumptionPowerW,
   exportPowerW,
   importPowerW,
+  pvVoltageV,
+  pvCurrentA,
+  acCurrentA,
+  gridStatusLabel,
   latitude,
   longitude,
   plantTimezone,
@@ -92,6 +105,7 @@ export function SolarHome3DCard({
   capacityKw,
   dayEnergyKwh,
   gridVoltageV,
+  voltageNominalV,
   voltageWarningV,
   voltageThresholdV,
   isVoltageAlert,
@@ -114,6 +128,9 @@ export function SolarHome3DCard({
   const [simDoy, setSimDoy] = useState<number>(
     dateStrToDayOfYear(liveParts.dateStr)
   );
+  const [simPvKw, setSimPvKw] = useState<number | null>(null);
+  const [simPvVoltageV, setSimPvVoltageV] = useState<number | null>(null);
+  const [simGridVoltageV, setSimGridVoltageV] = useState<number | null>(null);
   const [showShadowProfile, setShowShadowProfile] = useState(false);
 
   const coords = useMemo(
@@ -186,24 +203,89 @@ export function SolarHome3DCard({
     ]
   );
 
-  // Use real live telemetry in live mode (quiet 0 kW standby after midnight)
-  const displayPvDcW = simMode ? simPowers.pvDcW : Math.max(0, Math.round(dcInputW));
+  // Derive display values strictly from Live Telemetry by default, or Simulation Preview when toggled
+  const displayGridV =
+    simMode && simGridVoltageV !== null ? simGridVoltageV : gridVoltageV;
+  const displayIsVoltageAlert =
+    simMode && simGridVoltageV !== null
+      ? displayGridV >= voltageThresholdV
+      : isVoltageAlert;
+
+  const rawSimPvW =
+    simPvKw !== null ? Math.round(simPvKw * 1000) : simPowers.pvDcW;
+  const displayPvDcW = simMode ? rawSimPvW : Math.max(0, Math.round(dcInputW));
+
   const displayAcOutW = simMode
-    ? simPowers.acOutputW
+    ? displayIsVoltageAlert
+      ? 0
+      : simPvKw !== null
+      ? Math.round(rawSimPvW * 0.968)
+      : simPowers.acOutputW
     : Math.max(0, Math.round(generationPowerW));
+
   const displayHomeLoadW = simMode
     ? simPowers.homeLoadW
     : externalCtInstalled && consumptionPowerW !== null
     ? Math.max(0, Math.round(consumptionPowerW))
     : null;
+
   const displayExportW = simMode
-    ? simPowers.exportW
+    ? displayIsVoltageAlert
+      ? 0
+      : externalCtInstalled
+      ? Math.max(0, displayAcOutW - (simPowers.homeLoadW ?? 0))
+      : displayAcOutW
     : Math.max(0, Math.round(exportPowerW));
+
   const displayImportW = simMode
-    ? simPowers.importW
+    ? externalCtInstalled
+      ? Math.max(0, (simPowers.homeLoadW ?? 0) - displayAcOutW)
+      : 0
     : externalCtInstalled
     ? Math.max(0, Math.round(importPowerW))
     : 0;
+
+  const displayPvVoltageV = simMode
+    ? simPvVoltageV !== null
+      ? simPvVoltageV
+      : displayPvDcW > 15
+      ? 350
+      : 0
+    : pvVoltageV;
+
+  const displayPvCurrentA = simMode
+    ? displayPvDcW > 15 && displayPvVoltageV > 10
+      ? roundTo(displayPvDcW / displayPvVoltageV, 2)
+      : 0
+    : pvCurrentA;
+
+  const displayAcCurrentA = simMode
+    ? displayAcOutW > 15 && displayGridV > 100
+      ? roundTo(displayAcOutW / displayGridV, 2)
+      : 0
+    : acCurrentA;
+
+  const displayEffPct = simMode
+    ? displayPvDcW > 20 && displayAcOutW > 0
+      ? roundTo(Math.min(99.9, (displayAcOutW / displayPvDcW) * 100), 1)
+      : 0
+    : efficiencyPct;
+
+  const displaySolarKw = wattsToKw(displayPvDcW);
+  const displayGridStatus = displayIsVoltageAlert
+    ? "Over-Voltage Alert"
+    : displayExportW > 15
+    ? "Export"
+    : externalCtInstalled && displayImportW > 15
+    ? "Import"
+    : displayAcOutW >= 25
+    ? "Generating"
+    : simMode
+    ? "Grid Standby"
+    : gridStatusLabel;
+
+  const headroomV =
+    displayGridV > 0 ? roundTo(voltageThresholdV - displayGridV, 1) : null;
 
   const layout = summarizePanelLayout(panelPrefs);
 
@@ -226,7 +308,19 @@ export function SolarHome3DCard({
   const handleResetLive = () => {
     setSimMinute(liveParts.hour * 60 + liveParts.minute);
     setSimDoy(dateStrToDayOfYear(liveParts.dateStr));
+    setSimPvKw(null);
+    setSimPvVoltageV(null);
+    setSimGridVoltageV(null);
     setSimMode(false);
+  };
+
+  const handleSimModeChange = (nextSim: boolean) => {
+    setSimMode(nextSim);
+    if (!nextSim) {
+      setSimPvKw(null);
+      setSimPvVoltageV(null);
+      setSimGridVoltageV(null);
+    }
   };
 
   const fallbackData: PowerFlowFallbackData = {
@@ -236,10 +330,10 @@ export function SolarHome3DCard({
     homeLoadW: displayHomeLoadW,
     exportW: displayExportW,
     importW: displayImportW,
-    gridVoltageV,
+    gridVoltageV: displayGridV,
     voltageThresholdV,
     dayEnergyKwh,
-    efficiencyPct,
+    efficiencyPct: displayEffPct,
     layoutSummary: `${layout.totalPanels} Panels (${layout.breakdownLabel})`,
     seasonLabel: solarPos.season,
     elevationDeg: solarPos.elevationDeg,
@@ -248,41 +342,47 @@ export function SolarHome3DCard({
   };
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
+      {/* COMPLETELY BOX-FREE & BLENDED 3D Solar Simulation Stage */}
       <Solar3DErrorBoundary fallbackData={fallbackData}>
         <section
           aria-label="3D Home Solar Simulation and Sun Path"
-          className="rounded-xl liquid-card p-4 sm:p-5 space-y-3 min-w-0 overflow-hidden"
+          className="relative w-full min-w-0 overflow-visible space-y-2.5"
         >
-          {/* Clean Header Strip (no overlaid clutter on canvas) */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <Sun className="h-4 w-4 text-amber-500 shrink-0" />
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-50 truncate">
-                3D Home Solar Simulation
-              </h2>
-              {simMode && (
-                <span className="inline-flex items-center rounded-full border border-amber-500/30 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-600 dark:text-amber-400">
-                  Simulation
-                </span>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-              <span className="inline-flex items-center gap-1">
-                <Compass className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-                {solarPos.time12h} {timezoneLabel} · Elev{" "}
-                {solarPos.elevationDeg.toFixed(1)}° · Az{" "}
-                {solarPos.azimuthDeg.toFixed(0)}° {solarPos.compassLabel}
+          {/* Whisper-quiet floating astronomical status strip (no box wrapping canvas) */}
+          <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                  displayIsVoltageAlert
+                    ? "bg-red-500 animate-pulse"
+                    : simMode
+                    ? "bg-amber-500"
+                    : displayAcOutW >= 25
+                    ? "bg-emerald-500 animate-pulse"
+                    : "bg-slate-400"
+                }`}
+              />
+              <Compass className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+              <span>
+                {solarPos.season} · {solarPos.shortDateLabel} · {solarPos.time12h}{" "}
+                {timezoneLabel} · Elev {solarPos.elevationDeg.toFixed(1)}° · Az{" "}
+                {solarPos.azimuthDeg.toFixed(0)}° ({solarPos.compassLabel})
               </span>
-            </div>
+            </span>
+
+            {simMode && (
+              <span className="inline-flex items-center rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+                Simulation Preview
+              </span>
+            )}
           </div>
 
-          {/* 3D WebGL Canvas Stage */}
+          {/* Transparent, Borderless, Unclipped WebGL Canvas Stage */}
           {webglError ? (
             <PowerFlow2DFallback data={fallbackData} reason={webglError} />
           ) : (
-            <div className="relative w-full h-[270px] sm:h-[360px] lg:h-[420px] rounded-lg bg-[#090d16]/5 dark:bg-[#090d16] border border-[var(--suniq-border)] overflow-hidden">
+            <div className="relative w-full h-[290px] sm:h-[380px] lg:h-[450px] overflow-visible">
               <Solar3DScene
                 latitude={coords.latitude}
                 longitude={coords.longitude}
@@ -301,9 +401,15 @@ export function SolarHome3DCard({
                 homeLoadW={displayHomeLoadW}
                 exportW={displayExportW}
                 importW={displayImportW}
-                gridVoltageV={gridVoltageV}
+                gridVoltageV={displayGridV}
+                voltageNominalV={voltageNominalV}
                 voltageThresholdV={voltageThresholdV}
-                isVoltageAlert={isVoltageAlert}
+                isVoltageAlert={displayIsVoltageAlert}
+                pvVoltageV={displayPvVoltageV}
+                pvCurrentA={displayPvCurrentA}
+                acCurrentA={displayAcCurrentA}
+                efficiencyPct={displayEffPct}
+                gridStatusLabel={displayGridStatus}
                 panelLayout={panelPrefs}
                 shadowWindows={shadowProfile?.windows}
                 showShadowProfile={showShadowProfile}
@@ -312,61 +418,94 @@ export function SolarHome3DCard({
             </div>
           )}
 
-          {/* Sunrise → Sunset Progress Bar */}
-          <div className="space-y-1.5">
+          {/* Borderless Inline Voltage & Energy Flow Readout Strip */}
+          <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-1.5 px-2 text-xs tabular-nums">
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  displayPvDcW > 15 ? "bg-amber-500" : "bg-slate-400"
+                }`}
+              />
+              <span className="text-slate-500 dark:text-slate-400">PV DC:</span>
+              <strong
+                className={
+                  displayPvDcW > 15
+                    ? "text-amber-600 dark:text-amber-400"
+                    : "text-slate-700 dark:text-slate-200"
+                }
+              >
+                {displaySolarKw.toFixed(2)} kW
+              </strong>
+              <span className="text-slate-500 dark:text-slate-400">
+                ({displayPvVoltageV.toFixed(1)} V · {displayPvCurrentA.toFixed(2)} A)
+              </span>
+            </span>
+
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  displayIsVoltageAlert
+                    ? "bg-red-500 animate-pulse"
+                    : displayExportW > 15
+                    ? "bg-emerald-500"
+                    : "bg-slate-400"
+                }`}
+              />
+              <span className="text-slate-500 dark:text-slate-400">AC Grid:</span>
+              <strong
+                className={
+                  displayIsVoltageAlert
+                    ? "text-red-600 dark:text-red-400"
+                    : displayExportW > 15
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-slate-700 dark:text-slate-200"
+                }
+              >
+                {displayGridV > 0 ? `${displayGridV.toFixed(1)} V` : "--"} /{" "}
+                {voltageThresholdV.toFixed(0)} V limit
+              </strong>
+              <span className="text-slate-500 dark:text-slate-400">
+                ({displayAcCurrentA.toFixed(2)} A ·{" "}
+                {displayIsVoltageAlert
+                  ? `+${Math.abs(headroomV ?? 0).toFixed(1)} V OVER`
+                  : headroomV !== null
+                  ? `${headroomV.toFixed(1)} V headroom`
+                  : displayGridStatus}
+                )
+              </span>
+            </span>
+          </div>
+
+          {/* Minimal Borderless Sunrise → Sunset Progress Bar */}
+          <div className="mx-auto max-w-2xl px-2 space-y-1">
             <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
               <span className="inline-flex items-center gap-1">
                 <Sunrise className="h-3.5 w-3.5 text-amber-500" />
                 {activeSunWindow.sunrise12h}
               </span>
-              <span className="text-slate-700 dark:text-slate-200 font-semibold">
-                {solarProgressPct}% of daylight
+              <span className="text-slate-600 dark:text-slate-300">
+                {solarProgressPct}% daylight · {layout.totalPanels} panels (
+                {layout.compactLabel}) · Drag to orbit
               </span>
               <span className="inline-flex items-center gap-1">
                 {activeSunWindow.sunset12h}
                 <Sunset className="h-3.5 w-3.5 text-slate-400" />
               </span>
             </div>
-            <div className="w-full h-1.5 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+            <div className="w-full h-1.5 rounded-full bg-slate-200/80 dark:bg-slate-800/80 overflow-hidden">
               <div
                 className="h-full rounded-full bg-amber-500 dark:bg-amber-400 transition-all duration-500"
                 style={{ width: `${solarProgressPct}%` }}
               />
             </div>
           </div>
-
-          {/* Minimal Semantic Legend Footer */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-amber-500" />
-                PV → Inverter
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                Grid Export
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-red-500" />
-                Over-Voltage Alert
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-slate-400" />
-                Standby / Night
-              </span>
-            </div>
-
-            <span className="tabular-nums font-medium">
-              {layout.totalPanels} panels · {layout.compactLabel} · Drag to orbit
-            </span>
-          </div>
         </section>
       </Solar3DErrorBoundary>
 
-      {/* Collapsible 3D Sun-Path Scrubber & Roof Panel Planner */}
+      {/* Collapsible 3D Simulation & Panel Layout Settings */}
       <Solar3DSettingsSection
         simMode={simMode}
-        onSimModeChange={setSimMode}
+        onSimModeChange={handleSimModeChange}
         activeMinute={activeMinute}
         minScrubMin={minScrubMin}
         maxScrubMin={maxScrubMin}
@@ -379,7 +518,18 @@ export function SolarHome3DCard({
         seasonLabel={solarPos.season}
         sunrise12h={activeSunWindow.sunrise12h}
         sunset12h={activeSunWindow.sunset12h}
-        gridVoltageV={gridVoltageV}
+        capacityKw={capacityKw}
+        pvVoltageV={displayPvVoltageV}
+        pvCurrentA={displayPvCurrentA}
+        solarKw={displaySolarKw}
+        simPvKw={simPvKw}
+        onSimPvKwChange={setSimPvKw}
+        simPvVoltageV={simPvVoltageV}
+        onSimPvVoltageChange={setSimPvVoltageV}
+        simGridVoltageV={simGridVoltageV}
+        onSimGridVoltageChange={setSimGridVoltageV}
+        gridVoltageV={displayGridV}
+        voltageNominalV={voltageNominalV}
         voltageWarningV={voltageWarningV}
         voltageThresholdV={voltageThresholdV}
         prefs={panelPrefs}

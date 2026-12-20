@@ -36,8 +36,14 @@ export interface Solar3DSceneProps {
   exportW: number;
   importW: number;
   gridVoltageV: number;
+  voltageNominalV?: number;
   voltageThresholdV: number;
   isVoltageAlert?: boolean;
+  pvVoltageV?: number;
+  pvCurrentA?: number;
+  acCurrentA?: number;
+  efficiencyPct?: number;
+  gridStatusLabel?: string;
   panelLayout: PanelLayoutPreferences;
   shadowWindows?: RecurringShadowWindow[];
   showShadowProfile?: boolean;
@@ -144,6 +150,116 @@ function createCardinalSprite(label: string, accent = false): THREE.Sprite {
   const sprite = new THREE.Sprite(mat);
   sprite.scale.set(0.76, 0.76, 1);
   return sprite;
+}
+
+type TelemetryTone = "amber" | "emerald" | "red" | "slate";
+
+interface TelemetryBadgeSprite {
+  sprite: THREE.Sprite;
+  canvas: HTMLCanvasElement;
+  texture: THREE.CanvasTexture;
+  lastKey: string;
+  update: (
+    title: string,
+    primary: string,
+    secondary: string,
+    tone: TelemetryTone
+  ) => void;
+  dispose: () => void;
+}
+
+function createTelemetryBadgeSprite(widthPx = 360, heightPx = 128): TelemetryBadgeSprite {
+  const canvas = document.createElement("canvas");
+  canvas.width = widthPx;
+  canvas.height = heightPx;
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+
+  const mat = new THREE.SpriteMaterial({
+    map: texture,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(2.55, 0.91, 1);
+  sprite.renderOrder = 20;
+
+  let lastKey = "";
+  const ctx = canvas.getContext("2d");
+
+  const accentMap: Record<TelemetryTone, { dot: string; text: string; line: string }> = {
+    amber: { dot: "#f59e0b", text: "#fbbf24", line: "rgba(245, 158, 11, 0.55)" },
+    emerald: { dot: "#10b981", text: "#34d399", line: "rgba(16, 185, 129, 0.55)" },
+    red: { dot: "#ef4444", text: "#f87171", line: "rgba(239, 68, 68, 0.75)" },
+    slate: { dot: "#94a3b8", text: "#cbd5e1", line: "rgba(148, 163, 184, 0.35)" },
+  };
+
+  const update = (
+    title: string,
+    primary: string,
+    secondary: string,
+    tone: TelemetryTone
+  ) => {
+    const key = `${title}|${primary}|${secondary}|${tone}`;
+    if (key === lastKey || !ctx) return;
+    lastKey = key;
+
+    const palette = accentMap[tone];
+    ctx.clearRect(0, 0, widthPx, heightPx);
+
+    // Minimal borderless frosted dark badge (blends with #090d16 & light pages)
+    const r = 20;
+    const pad = 6;
+    const w = widthPx - pad * 2;
+    const h = heightPx - pad * 2;
+    ctx.beginPath();
+    ctx.roundRect(pad, pad, w, h, r);
+    ctx.fillStyle = "rgba(9, 13, 22, 0.78)";
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = palette.line;
+    ctx.stroke();
+
+    // Accent dot
+    ctx.beginPath();
+    ctx.arc(pad + 24, pad + 26, 6.5, 0, Math.PI * 2);
+    ctx.fillStyle = palette.dot;
+    ctx.fill();
+
+    // Title
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "rgba(203, 213, 225, 0.92)";
+    ctx.font = "600 18px system-ui, -apple-system, sans-serif";
+    ctx.fillText(title, pad + 40, pad + 27);
+
+    // Primary metric (tabular look)
+    ctx.fillStyle = palette.text;
+    ctx.font = "700 32px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillText(primary, pad + 20, pad + 64);
+
+    // Secondary voltage/current/limit line
+    ctx.fillStyle = "rgba(226, 232, 240, 0.88)";
+    ctx.font = "500 19px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillText(secondary, pad + 20, pad + 98);
+
+    texture.needsUpdate = true;
+  };
+
+  return {
+    sprite,
+    canvas,
+    texture,
+    lastKey,
+    update,
+    dispose: () => {
+      texture.dispose();
+      mat.dispose();
+    },
+  };
 }
 
 function facingToYawRad(facing: RoofFacingDirection): number {
@@ -357,7 +473,7 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     const camera = new THREE.PerspectiveCamera(42, initialW / initialH, 0.1, 100);
     const updateCameraDistance = (w: number, h: number) => {
       const aspect = w / Math.max(1, h);
-      const scale = aspect < 1.15 ? 1.24 : aspect < 1.45 ? 1.12 : 1.0;
+      const scale = aspect < 1.15 ? 1.32 : aspect < 1.45 ? 1.18 : 1.06;
       camera.position.set(7.2 * scale, 6.7 * scale, 15.0 * scale);
       camera.aspect = aspect;
       camera.updateProjectionMatrix();
@@ -1006,6 +1122,15 @@ export function Solar3DScene(props: Solar3DSceneProps) {
     const homePulses = makePulses(4, 0xfb923c);
     const ksebPulses = makePulses(4, 0x10b981);
 
+    // Floating crisp 3D telemetry badges anchored directly to PV Array, Inverter & Grid Pole
+    const pvBadge = createTelemetryBadgeSprite(360, 128);
+    pvBadge.sprite.position.set(-1.35, 3.85, 0.1);
+    const inverterBadge = createTelemetryBadgeSprite(330, 128);
+    inverterBadge.sprite.position.set(1.75, 2.38, -0.55);
+    const gridBadge = createTelemetryBadgeSprite(410, 128);
+    gridBadge.sprite.position.set(3.85, 4.75, 0.15);
+    scene.add(pvBadge.sprite, inverterBadge.sprite, gridBadge.sprite);
+
     // Yellow Sunbeam pulses (Sun -> Single-Roof Columns)
     const beamMat = new THREE.MeshBasicMaterial({
       color: 0xfde047,
@@ -1191,7 +1316,9 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       const ksebActive = acExporting || acImporting;
       const ksebW = acExporting ? s.exportW : s.importW;
       const ksebSpeed = 0.35 + Math.min(0.65, ksebW / 5000);
-      ksebPulses.mat.color.setHex(acImporting ? 0xf59e0b : 0x10b981);
+      ksebPulses.mat.color.setHex(
+        isOverVolt ? 0xef4444 : acImporting ? 0xf59e0b : 0x10b981
+      );
       ksebPulses.items.forEach((m, idx) => {
         m.visible = ksebActive;
         if (!ksebActive) return;
@@ -1199,6 +1326,58 @@ export function Solar3DScene(props: Solar3DSceneProps) {
         const t = acImporting ? 1 - rawT : rawT;
         m.position.copy(ksebCurve.getPointAt(t));
       });
+
+      // 5) Update anchored floating 3D voltage & flow badges (only redraws on value change)
+      const pvKwStr = `${(Math.max(0, s.pvDcW) / 1000).toFixed(2)} kW`;
+      const pvVStr = (s.pvVoltageV ?? 0).toFixed(1);
+      const pvAStr = (s.pvCurrentA ?? 0).toFixed(2);
+      pvBadge.update(
+        "PV ARRAY · DC",
+        pvKwStr,
+        `${pvVStr}V · ${pvAStr}A`,
+        dcActive ? "amber" : "slate"
+      );
+
+      const invKwStr = `${(Math.max(0, s.inverterAcW) / 1000).toFixed(2)} kW`;
+      const effVal = s.efficiencyPct ?? 0;
+      const invSub =
+        effVal > 0
+          ? `${effVal.toFixed(1)}% eff · ${isOverVolt ? "TRIP ALERT" : "ON-GRID"}`
+          : isOverVolt
+          ? "OVER-VOLTAGE"
+          : "Standby";
+      inverterBadge.update(
+        "INVERTER · AC",
+        invKwStr,
+        invSub,
+        isOverVolt ? "red" : s.inverterAcW >= 25 ? "emerald" : "slate"
+      );
+
+      const gridV = Number.isFinite(s.gridVoltageV) ? s.gridVoltageV : 0;
+      const limitV = Number.isFinite(s.voltageThresholdV) ? s.voltageThresholdV : 264;
+      const acA = Number.isFinite(s.acCurrentA ?? 0) ? (s.acCurrentA ?? 0) : 0;
+      const gridTitle = isOverVolt
+        ? "GRID · ALERT"
+        : s.gridStatusLabel
+        ? `GRID · ${s.gridStatusLabel.toUpperCase().slice(0, 14)}`
+        : acExporting
+        ? "GRID · EXPORT"
+        : acImporting
+        ? "GRID · IMPORT"
+        : "GRID · STANDBY";
+      const gridPrimary = gridV > 0 ? `${gridV.toFixed(1)}V / ${limitV.toFixed(0)}V` : `-- / ${limitV.toFixed(0)}V`;
+      const headroom = gridV > 0 ? limitV - gridV : null;
+      const gridSecondary = isOverVolt
+        ? `${acA.toFixed(2)}A · +${Math.abs(headroom ?? 0).toFixed(1)}V OVER`
+        : headroom !== null
+        ? `${acA.toFixed(2)}A · ${headroom.toFixed(1)}V safe`
+        : `${acA.toFixed(2)}A · limit ${limitV.toFixed(1)}V`;
+      gridBadge.update(
+        gridTitle,
+        gridPrimary,
+        gridSecondary,
+        isOverVolt ? "red" : acExporting ? "emerald" : acImporting ? "amber" : "slate"
+      );
 
       controls.update();
       renderer.render(scene, camera);
@@ -1229,6 +1408,9 @@ export function Solar3DScene(props: Solar3DSceneProps) {
       beamMat.dispose();
       sunArcMat.dispose();
       tubeMatDc.dispose();
+      pvBadge.dispose();
+      inverterBadge.dispose();
+      gridBadge.dispose();
       shadowOverlayMat.dispose();
       Object.values(shadowTextures).forEach((tex) => tex.dispose());
       disposeObjectSubtree(scene);
