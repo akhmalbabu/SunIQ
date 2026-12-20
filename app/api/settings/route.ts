@@ -2,6 +2,10 @@ import { NextRequest, NextResponse, after, connection } from "next/server";
 import { isPlantConfigured, requireAuthWithConfig } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { clearLiveDeyeCache, syncDeyeData } from "@/lib/deye-service";
+import {
+  sanitizePanelLayoutPrefs,
+  serializePanelLayoutPrefs,
+} from "@/lib/solar-3d-config";
 import { getWeatherAndSolarForecast } from "@/lib/weather-service";
 import { formatIstDateTime12h, getBillingCycleWindow } from "@/lib/time";
 import {
@@ -64,6 +68,7 @@ export async function GET(request: NextRequest) {
         localTime: formatPlantIso(new Date(), plantTimezone),
         panelTilt: config.panelTilt,
         panelAzimuth: config.panelAzimuth,
+        panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
         lastPanelCleanDate: config.lastPanelCleanDate ?? null,
         efficiencyCalFactor: config.efficiencyCalFactor,
         hasGeminiKey: Boolean(effectiveKey),
@@ -219,6 +224,9 @@ async function handleSaveSettings(request: NextRequest) {
     if (typeof body.invertCtDirection === "boolean") {
       data.invertCtDirection = body.invertCtDirection;
     }
+    if (body.panelLayoutConfig !== undefined && body.panelLayoutConfig !== null) {
+      data.panelLayoutConfig = serializePanelLayoutPrefs(body.panelLayoutConfig);
+    }
     if (body.lastPanelCleanDate === null) {
       data.lastPanelCleanDate = null;
     } else if (
@@ -295,6 +303,7 @@ async function handleSaveSettings(request: NextRequest) {
         localTime: formatPlantIso(new Date(), updatedTz),
         hasGeminiKey: Boolean(effectiveKey),
         maskedGeminiKey: maskGeminiKey(effectiveKey),
+        panelLayoutConfig: sanitizePanelLayoutPrefs(updated.panelLayoutConfig),
         lastPanelCleanDate: updated.lastPanelCleanDate ?? null,
       },
       { headers: { "Cache-Control": "no-store" } }

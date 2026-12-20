@@ -6,6 +6,10 @@ import { getWeatherAndSolarForecast } from "@/lib/weather-service";
 import { analyzeShadowProfileAndHealth } from "@/lib/shadow-profiler";
 import { computeMonthlyGridLossReport } from "@/lib/grid-loss-tracker";
 import { computePanelCleaningStatus } from "@/lib/smart-features";
+import {
+  sanitizePanelLayoutPrefs,
+  summarizePanelLayout,
+} from "@/lib/solar-3d-config";
 import { resolvePlantCoordinates } from "@/lib/sun-astronomy";
 import {
   formatIstDateShort,
@@ -248,7 +252,8 @@ export async function GET(request: NextRequest) {
     });
 
     const coords = resolvePlantCoordinates(config.latitude, config.longitude);
-    const arraySummary = `${config.panelTilt.toFixed(1)}° tilt · ${config.panelAzimuth.toFixed(0)}° azimuth`;
+    const panelLayout = sanitizePanelLayoutPrefs(config.panelLayoutConfig);
+    const layoutSummary = summarizePanelLayout(panelLayout);
 
     // 1. Solar Generation Summary for the Reporting Month
     const dailyTotalKwh = monthDailyRows.reduce((s, d) => s + d.generationKwh, 0);
@@ -388,7 +393,7 @@ export async function GET(request: NextRequest) {
         plantName: config.plantName,
         capacityKw: config.capacityKw,
         systemType: "Deye On-Grid (Single-Phase 230V)",
-        arraySummary,
+        arraySummary: layoutSummary.singleRoofBadge,
         panelTilt: config.panelTilt,
         panelAzimuth: config.panelAzimuth,
         coordinatesLabel: `${coords.latitude.toFixed(4)}° N, ${coords.longitude.toFixed(4)}° E`,

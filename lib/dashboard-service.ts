@@ -18,6 +18,7 @@ import {
   computeSunriseSunsetForDate,
   resolvePlantCoordinates,
 } from "./sun-astronomy";
+import { sanitizePanelLayoutPrefs } from "./solar-3d-config";
 import {
   computePanelCleaningStatus,
   computeSmartApplianceAdvice,
@@ -973,6 +974,7 @@ export async function getCompleteDashboardSnapshot(options: {
       plantTimezone: plantTz,
       panelTilt: config.panelTilt,
       panelAzimuth: config.panelAzimuth,
+      panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
       lastPanelCleanDate: config.lastPanelCleanDate ?? null,
       efficiencyCalFactor: weather.efficiencyCalFactor,
       voltageNominal: config.voltageNominal,

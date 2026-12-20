@@ -9,6 +9,7 @@ import {
 } from "@/lib/smart-features";
 import { analyzeShadowProfileAndHealth } from "@/lib/shadow-profiler";
 import { resolvePlantCoordinates } from "@/lib/sun-astronomy";
+import { sanitizePanelLayoutPrefs } from "@/lib/solar-3d-config";
 import {
   getHourlyWeatherForDate,
   getWeatherAndSolarForecast,
@@ -323,6 +324,7 @@ async function buildWeatherDateResponse(
         capacityKw: config.capacityKw,
         panelTilt: config.panelTilt,
         panelAzimuth: config.panelAzimuth,
+        panelLayoutConfig: sanitizePanelLayoutPrefs(config.panelLayoutConfig),
         lastPanelCleanDate: config.lastPanelCleanDate ?? null,
       },
       panelCleaning,

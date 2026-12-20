@@ -20,7 +20,8 @@ import {
   CombinedChartPoint,
   CombinedSolarChart,
 } from "@/components/CombinedSolarChart";
-import { PowerFlowCard } from "@/components/PowerFlowCard";
+import { SolarHome3DCard } from "@/components/SolarHome3DCard";
+import type { PanelLayoutSyncStatus } from "@/components/Solar3DSettingsSection";
 import { LightningSafetyBanner } from "@/components/LightningSafetyBanner";
 import { PanelCleaningPill } from "@/components/PanelCleaningPill";
 import { AutonomousHourlyReportSection } from "@/components/AutonomousHourlyReportSection";
@@ -34,11 +35,14 @@ import {
   setClientCache,
 } from "@/lib/client-cache";
 import { mergeLivePointChronological } from "@/lib/live-chart-merge";
+import { roundTo, wattsToKw } from "@/lib/solarCalculations";
 import {
-  computeSolarDayProgress,
-  roundTo,
-  wattsToKw,
-} from "@/lib/solarCalculations";
+  PanelLayoutPreferences,
+  loadStoredPanelLayoutPrefs,
+  sanitizePanelLayoutPrefs,
+  saveStoredPanelLayoutPrefs,
+} from "@/lib/solar-3d-config";
+import type { ShadowProfilerResult } from "@/lib/shadow-profiler";
 import { getIstParts, shiftIstDate } from "@/lib/time";
 import type { SunWindowBounds } from "@/lib/sun-astronomy";
 import type { WeatherStormAlert } from "@/lib/weather-service";
@@ -85,7 +89,10 @@ interface DashboardSnapshot {
     plantName: string;
     capacityKw: number;
     deyeConnected: boolean;
+    latitude?: number;
+    longitude?: number;
     plantTimezone?: string;
+    panelLayoutConfig?: PanelLayoutPreferences;
     voltageNominal: number;
     voltageWarning: number;
     voltageThreshold: number;
@@ -95,7 +102,21 @@ interface DashboardSnapshot {
     lastSyncedLabel: string;
   };
   weather?: {
+    location?: {
+      latitude?: number;
+      longitude?: number;
+    };
+    todayAvgCloudCoverPct?: number;
+    todayHourly?: Array<{
+      hour: number;
+      cloudCoverPct: number;
+      irradianceWm2: number;
+      predictedPowerW: number;
+      tempC: number;
+    }>;
     todaySunWindow?: Partial<SunWindowBounds> & {
+      sunriseIso?: string;
+      sunsetIso?: string;
       sunrise12h?: string;
       sunset12h?: string;
       sunriseMinute?: number;
@@ -105,6 +126,7 @@ interface DashboardSnapshot {
     };
     stormAlert?: WeatherStormAlert;
   };
+  shadowProfile?: ShadowProfilerResult;
   panelCleaning?: PanelCleaningStatus;
   hourlyAiStatus?: {
     currentHourSlot: number;
@@ -183,6 +205,23 @@ export default function OverviewClient() {
   const [dateBusy, setDateBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [panelPrefs, setPanelPrefs] = useState<PanelLayoutPreferences>(() => {
+    if (initialCachedSnapshot?.config?.panelLayoutConfig) {
+      return sanitizePanelLayoutPrefs(
+        initialCachedSnapshot.config.panelLayoutConfig
+      );
+    }
+    return loadStoredPanelLayoutPrefs(userId);
+  });
+  const [layoutSyncStatus, setLayoutSyncStatus] =
+    useState<PanelLayoutSyncStatus>("synced");
+  const layoutRevisionRef = useRef(0);
+  const pendingLayoutRef = useRef(false);
+  const saveLayoutTimerRef = useRef<number | null>(null);
+  const panelPrefsRef = useRef(panelPrefs);
+  useEffect(() => {
+    panelPrefsRef.current = panelPrefs;
+  }, [panelPrefs]);
 
   const activePlantTz: string | undefined =
     data?.config?.plantTimezone ??
@@ -190,6 +229,93 @@ export default function OverviewClient() {
     initialCachedSnapshot?.config?.plantTimezone ??
     initialCachedSnapshot?.navigation?.timezone ??
     undefined;
+
+  const [liveParts, setLiveParts] = useState(() =>
+    getIstParts(new Date(), activePlantTz)
+  );
+  useEffect(() => {
+    const tick = () => setLiveParts(getIstParts(new Date(), activePlantTz));
+    tick();
+    const id = window.setInterval(tick, 30_000);
+    return () => window.clearInterval(id);
+  }, [activePlantTz]);
+
+  const persistPanelLayoutToServer = useCallback(
+    async (prefsToSave: PanelLayoutPreferences, rev: number) => {
+      if (!userId) return;
+      const sanitized = sanitizePanelLayoutPrefs(prefsToSave);
+      setLayoutSyncStatus("saving");
+      try {
+        const res = await fetch("/api/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          cache: "no-store",
+          body: JSON.stringify({ panelLayoutConfig: sanitized }),
+        });
+        if (!res.ok) {
+          if (rev === layoutRevisionRef.current) setLayoutSyncStatus("error");
+          return;
+        }
+        const json = (await res.json()) as {
+          panelLayoutConfig?: PanelLayoutPreferences;
+        };
+        const confirmed = json.panelLayoutConfig
+          ? sanitizePanelLayoutPrefs(json.panelLayoutConfig)
+          : sanitized;
+        if (rev === layoutRevisionRef.current) {
+          pendingLayoutRef.current = false;
+          saveStoredPanelLayoutPrefs(confirmed, userId);
+          setPanelPrefs(confirmed);
+          setLayoutSyncStatus("synced");
+          setData((prev) =>
+            prev
+              ? { ...prev, config: { ...prev.config, panelLayoutConfig: confirmed } }
+              : prev
+          );
+          invalidateClientCache(userId, "settings");
+        }
+      } catch {
+        if (rev === layoutRevisionRef.current) setLayoutSyncStatus("error");
+      }
+    },
+    [userId]
+  );
+
+  const handleUpdatePanelLayout = useCallback(
+    (next: PanelLayoutPreferences) => {
+      const sanitized = sanitizePanelLayoutPrefs(next);
+      setPanelPrefs(sanitized);
+      saveStoredPanelLayoutPrefs(sanitized, userId);
+      pendingLayoutRef.current = true;
+      const rev = ++layoutRevisionRef.current;
+      setLayoutSyncStatus("saving");
+      if (saveLayoutTimerRef.current) {
+        window.clearTimeout(saveLayoutTimerRef.current);
+      }
+      saveLayoutTimerRef.current = window.setTimeout(() => {
+        void persistPanelLayoutToServer(sanitized, rev);
+      }, 650);
+    },
+    [userId, persistPanelLayoutToServer]
+  );
+
+  const handleSavePanelLayoutNow = useCallback(() => {
+    if (saveLayoutTimerRef.current) {
+      window.clearTimeout(saveLayoutTimerRef.current);
+      saveLayoutTimerRef.current = null;
+    }
+    const rev = ++layoutRevisionRef.current;
+    pendingLayoutRef.current = true;
+    void persistPanelLayoutToServer(panelPrefsRef.current, rev);
+  }, [persistPanelLayoutToServer]);
+
+  useEffect(() => {
+    return () => {
+      if (saveLayoutTimerRef.current) {
+        window.clearTimeout(saveLayoutTimerRef.current);
+      }
+    };
+  }, []);
 
   const fetchDashboard = useCallback(
     async (opts?: {
@@ -233,6 +359,11 @@ export default function OverviewClient() {
           setData(json);
           selectedDateRef.current = json.navigation.selectedDate;
           setClientCache(userId, "ui:overview:date", json.navigation.selectedDate);
+          if (json.config?.panelLayoutConfig && !pendingLayoutRef.current) {
+            const dbPrefs = sanitizePanelLayoutPrefs(json.config.panelLayoutConfig);
+            setPanelPrefs(dbPrefs);
+            saveStoredPanelLayoutPrefs(dbPrefs, userId);
+          }
         } else if (!data && !cached) {
           setLoadError("Unable to load solar telemetry right now.");
         }
@@ -426,12 +557,7 @@ export default function OverviewClient() {
     ? liveOverlay.metrics.liveStatus
     : row1.liveStatus;
 
-  const plantParts = getIstParts(new Date(), activePlantTz);
-  const solarProgress = computeSolarDayProgress({
-    plantTimezone: activePlantTz,
-    sunriseMinute: data.weather?.todaySunWindow?.sunriseMinute,
-    sunsetMinute: data.weather?.todaySunWindow?.sunsetMinute,
-  });
+  const plantParts = liveParts;
 
   const chartSeries =
     isToday && liveOverlay && liveOverlay.dateStr === navigation.selectedDate
@@ -664,8 +790,8 @@ export default function OverviewClient() {
         </div>
       </section>
 
-      {/* 3. Live Energy Flow & Sunrise-to-Sunset Progress */}
-      <PowerFlowCard
+      {/* 3. Interactive 3D Home Solar Simulation & Sun-Path Progress */}
+      <SolarHome3DCard
         externalCtInstalled={Boolean(
           config.externalCtInstalled ?? row1.externalCtInstalled
         )}
@@ -675,15 +801,26 @@ export default function OverviewClient() {
         consumptionPowerW={consumptionPowerW}
         exportPowerW={exportPowerW}
         importPowerW={importPowerW}
-        sunrise12h={data.weather?.todaySunWindow?.sunrise12h ?? "06:00 AM"}
-        sunset12h={data.weather?.todaySunWindow?.sunset12h ?? "06:30 PM"}
-        solarProgress={solarProgress}
-        localTimeLabel={plantParts.time12h}
+        latitude={config.latitude ?? data.weather?.location?.latitude}
+        longitude={config.longitude ?? data.weather?.location?.longitude}
+        plantTimezone={activePlantTz}
         timezoneLabel={navigation.tzAbbr ?? plantParts.tzAbbr}
         capacityKw={config.capacityKw}
+        dayEnergyKwh={todayKwh}
+        gridVoltageV={acVoltage}
+        voltageWarningV={config.voltageWarning}
+        voltageThresholdV={voltageLimit}
         isVoltageAlert={isVoltageAlert}
-        acVoltage={acVoltage}
-        voltageLimit={voltageLimit}
+        cloudCoverPct={data.weather?.todayAvgCloudCoverPct}
+        sunriseIso={data.weather?.todaySunWindow?.sunriseIso}
+        sunsetIso={data.weather?.todaySunWindow?.sunsetIso}
+        hourlyWeather={data.weather?.todayHourly}
+        liveParts={liveParts}
+        panelPrefs={panelPrefs}
+        layoutSyncStatus={layoutSyncStatus}
+        shadowProfile={data.shadowProfile}
+        onUpdatePanelLayout={handleUpdatePanelLayout}
+        onSavePanelLayoutNow={handleSavePanelLayoutNow}
       />
 
       {/* 4. Solar Generation & Grid Voltage Chart */}
