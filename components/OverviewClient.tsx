@@ -710,8 +710,8 @@ export default function OverviewClient() {
             icon={<Zap className="h-3.5 w-3.5 text-amber-500" />}
           />
 
-          {/* KPI 3: Grid Voltage & Current (links to detailed Grid Health page) */}
-          <Link href="/over-voltage" className="block h-full min-w-0">
+          {/* KPI 3: Grid Voltage & Current (links to standalone Grid Voltage tab) */}
+          <Link href="/grid-voltage" className="block h-full min-w-0 group">
             <MetricCard
               label="Grid Voltage & Current"
               mobileLabel="Grid V & A"
@@ -727,7 +727,7 @@ export default function OverviewClient() {
                   ? "text-red-600 dark:text-red-400"
                   : "text-emerald-600 dark:text-emerald-400"
               }
-              statusLine={`Limit ${voltageLimit.toFixed(1)} V · Peak ${row2.todayPeakVoltageV.toFixed(1)} V`}
+              statusLine={`Limit ${voltageLimit.toFixed(1)} V · Open Grid Voltage →`}
               icon={
                 <Activity
                   className={`h-3.5 w-3.5 ${
@@ -735,7 +735,7 @@ export default function OverviewClient() {
                   }`}
                 />
               }
-              className="hover:border-slate-400/40 dark:hover:border-slate-600/60 transition-colors"
+              className="group-hover:border-slate-400/40 dark:group-hover:border-slate-600/60 transition-colors"
             />
           </Link>
 

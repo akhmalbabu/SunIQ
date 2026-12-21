@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  Activity,
   Bell,
   CheckCheck,
   Clock,
@@ -57,11 +58,12 @@ interface HeaderSettingsMeta {
 }
 
 const NAV_ITEMS = [
-  { href: "/", label: "Overview", icon: LayoutDashboard },
-  { href: "/reports", label: "Reports", icon: FileText },
-  { href: "/weather", label: "Weather", icon: CloudSun },
-  { href: "/billing", label: "Billing", icon: ReceiptIndianRupee },
-  { href: "/settings", label: "Settings", icon: Settings },
+  { href: "/", label: "Overview", mobileLabel: "Overview", icon: LayoutDashboard },
+  { href: "/grid-voltage", label: "Grid Voltage", mobileLabel: "Grid", icon: Activity },
+  { href: "/reports", label: "Reports", mobileLabel: "Reports", icon: FileText },
+  { href: "/weather", label: "Weather", mobileLabel: "Weather", icon: CloudSun },
+  { href: "/billing", label: "Billing", mobileLabel: "Billing", icon: ReceiptIndianRupee },
+  { href: "/settings", label: "Settings", mobileLabel: "Settings", icon: Settings },
 ] as const;
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -223,7 +225,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               const Icon = item.icon;
               const active =
                 pathname === item.href ||
-                (item.href === "/" && pathname === "/over-voltage");
+                (item.href === "/grid-voltage" && pathname === "/over-voltage");
               return (
                 <Link
                   key={item.href}
@@ -318,24 +320,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         aria-label="Mobile Navigation"
         className="md:hidden fixed bottom-0 inset-x-0 z-40 pointer-events-none px-3 pb-[calc(0.5rem+env(safe-area-inset-bottom))]"
       >
-        <div className="liquid-floating-nav pointer-events-auto mx-auto max-w-md rounded-xl grid grid-cols-5 p-1">
+        <div className="liquid-floating-nav pointer-events-auto mx-auto max-w-md rounded-xl grid grid-cols-6 p-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active =
               pathname === item.href ||
-              (item.href === "/" && pathname === "/over-voltage");
+              (item.href === "/grid-voltage" && pathname === "/over-voltage");
             return (
               <Link
                 key={item.href}
                 href={item.href}
-                className={`liquid-press flex flex-col items-center justify-center gap-0.5 rounded-lg py-2 px-1 text-[10px] font-medium tracking-tight truncate min-w-0 ${
+                className={`liquid-press flex flex-col items-center justify-center gap-0.5 rounded-lg py-2 px-0.5 text-[10px] font-medium tracking-tight truncate min-w-0 ${
                   active
                     ? "bg-emerald-600 text-white"
                     : "text-slate-600 dark:text-slate-400"
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                <span className="truncate max-w-full">{item.label}</span>
+                <span className="truncate max-w-full">{item.mobileLabel}</span>
               </Link>
             );
           })}

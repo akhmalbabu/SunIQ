@@ -233,7 +233,7 @@ export function Solar3DSettingsSection({
               </div>
 
               <Link
-                href="/settings"
+                href="/grid-voltage#limits"
                 className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
               >
                 <Settings className="h-3 w-3" />

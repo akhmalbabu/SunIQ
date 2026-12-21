@@ -160,14 +160,19 @@ async function handleSaveSettings(request: NextRequest) {
       data.panelAzimuth = Math.max(-180, Math.min(180, panelAzimuth));
     }
 
+    const voltageNominal = num(body.voltageNominal);
+    if (voltageNominal !== null) {
+      data.voltageNominal = Math.max(100, Math.min(280, voltageNominal));
+    }
+
     const voltageWarning = num(body.voltageWarning);
     if (voltageWarning !== null) {
-      data.voltageWarning = Math.max(230, Math.min(270, voltageWarning));
+      data.voltageWarning = Math.max(100, Math.min(280, voltageWarning));
     }
 
     const voltageThreshold = num(body.voltageThreshold);
     if (voltageThreshold !== null) {
-      data.voltageThreshold = Math.max(240, Math.min(280, voltageThreshold));
+      data.voltageThreshold = Math.max(110, Math.min(300, voltageThreshold));
     }
 
     const billingResetDay = num(body.billingResetDay);
@@ -253,7 +258,15 @@ async function handleSaveSettings(request: NextRequest) {
 
     const updatedTz = resolvePlantTimezone(updated.plantTimezone);
 
-    if (ctChanged || tzChanged || coordsChanged) {
+    const voltageChanged =
+      (data.voltageNominal !== undefined &&
+        data.voltageNominal !== auth.config.voltageNominal) ||
+      (data.voltageWarning !== undefined &&
+        data.voltageWarning !== auth.config.voltageWarning) ||
+      (data.voltageThreshold !== undefined &&
+        data.voltageThreshold !== auth.config.voltageThreshold);
+
+    if (ctChanged || tzChanged || coordsChanged || voltageChanged) {
       clearLiveDeyeCache(auth.user.id);
     }
 
@@ -303,6 +316,9 @@ async function handleSaveSettings(request: NextRequest) {
         localTime: formatPlantIso(new Date(), updatedTz),
         hasGeminiKey: Boolean(effectiveKey),
         maskedGeminiKey: maskGeminiKey(effectiveKey),
+        voltageNominal: updated.voltageNominal,
+        voltageWarning: updated.voltageWarning,
+        voltageThreshold: updated.voltageThreshold,
         panelLayoutConfig: sanitizePanelLayoutPrefs(updated.panelLayoutConfig),
         lastPanelCleanDate: updated.lastPanelCleanDate ?? null,
       },

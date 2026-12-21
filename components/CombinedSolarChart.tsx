@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import {
   Area,
   CartesianGrid,
@@ -47,9 +48,17 @@ export function CombinedSolarChart({
       className="rounded-xl liquid-card p-4 sm:p-5"
     >
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
-        <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-50">
-          Solar Generation &amp; Grid Voltage
-        </h2>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-50">
+            Solar Generation &amp; Grid Voltage
+          </h2>
+          <Link
+            href="/grid-voltage"
+            className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap"
+          >
+            Open Grid Voltage →
+          </Link>
+        </div>
 
         <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-500 dark:text-slate-400">
           <span className="inline-flex items-center gap-1.5">
